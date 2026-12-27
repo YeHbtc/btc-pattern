@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh BTCUSDT hourly candles and rebuild dashboard
+
+[Service]
+WorkingDirectory=%h/btc-pattern
+ExecStart=/usr/bin/python3 refresh.py
+Type=oneshot
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+UMask=0077

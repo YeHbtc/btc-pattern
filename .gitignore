@@ -1,0 +1,49 @@
+# Local credentials and private configuration
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+*.jks
+*.kdbx
+.ssh/
+.aws/
+id_rsa*
+id_ecdsa*
+id_ed25519*
+credentials*
+secrets*
+*.token
+*.kubeconfig
+*.local
+*.local.*
+
+# Python and editor state
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/
+.DS_Store
+
+# Generated dashboard, local exports, backups and runtime databases
+/public/
+/scratch/
+/data/
+*.csv
+*.sqlite*
+*.db
+*.db-*
+*.log
+*.tmp
+*.bak
+*.zip
+*.tar*
+# The installer reads this checked-in 2024 seed. Run updates in a separate copy.
+!/btc.sqlite3
