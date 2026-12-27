@@ -98,36 +98,6 @@ systemctl --user disable --now btc-pattern-refresh.timer btc-pattern.service
 systemctl --user stop btc-pattern-refresh.service
 ```
 
-## 接入 yeh-eth.duckdns.org
+## 数据来源与许可证
 
-本节适用于指定的现有站点。仅在数据机上按上文安装。若已安装，先查看现有服务。不要修改交易机、DNS、安全组或公网监听端口。
-
-先验证回环地址上的后端。
-
-```sh
-curl -fsS http://127.0.0.1:18741/ | grep -q BTCUSDT
-```
-
-检查现有 HTTPS 站点及路由，确认 `/btc` 和 `/btc/` 未被占用，备份站点配置。页面仅包含公开行情。若需私用，请保留或添加站点鉴权。未设置访问控制时，知道地址的人均可访问。
-
-根据现有反向代理选择以下一种配置。配置片段适用于代理和服务在同一主机的情形。若代理运行在容器内，容器内的 `127.0.0.1` 通常指向容器自身，请按现有网络配置调整上游。
-
-### Nginx
-
-将 `btc.nginx.conf` 内的 `location` 段加入现有域名对应的 HTTPS `server` 块。保留原有路由和安全头，特别注意 `location` 内的 `add_header` 可能影响上层安全头继承。检查配置通过后重载。
-
-```sh
-sudo nginx -t && sudo systemctl reload nginx
-```
-
-### Caddy
-
-将 `btc.caddy` 中的规则合并进已有域名块。若已有兜底响应，确保 `/btc/` 命中时优先处理专用路由。使用默认配置路径时执行下列检查及重载命令。
-
-```sh
-sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
-```
-
-### 验证与回滚
-
-访问 <https://yeh-eth.duckdns.org/btc/>，验证现货与永续切换和原有首页，检查定时器和同步日志，记录两个市场的末根 UTC 时间。若原站点异常，恢复备份、重新检查配置并重载。请勿分享私钥、令牌或完整服务器配置。
+行情来自币安公开接口（现货 api.binance.com、U本位合约 fapi.binance.com），无需 API 密钥；内置数据库为公开 K 线快照。代码以 MIT 许可证开源，见 LICENSE。历史相似不代表未来收益，不构成投资建议。
