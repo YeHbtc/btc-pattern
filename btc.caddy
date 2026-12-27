@@ -1,4 +1,4 @@
-# Insert only in the existing yeh-eth.duckdns.org site block.
+# Insert only in the existing your-domain.example.com site block.
 redir /btc /btc/ 308
 handle /btc/ {
     rewrite * /index.html
