@@ -41,7 +41,7 @@ python -m pytest -q
 (cd web && node --experimental-strip-types --test tests/chartModel.test.mjs)
 ```
 
-可选浏览器验收需要已启动的 V2 实例、已加载的本版完整六周期快照、Python Playwright 和 Chromium。先等待初次扫描完成，再运行 `BTC_BASE_URL=http://127.0.0.1:18742/ python scripts/browser_check.py`。默认将截图保存到 runtime/checks。此脚本执行真实的只读匹配请求。
+可选浏览器验收需要已启动的 V2 实例、已加载的本版完整六周期快照、Python Playwright 和 Chromium。先等待初次扫描完成，再运行 `BTC_BASE_URL=http://127.0.0.1:18742/ python scripts/browser_check.py`。默认将截图保存到 runtime/checks。此脚本执行真实的只读匹配请求。为避免同一 IP 每分钟 30 次请求的上限，完成接口验收后请间隔一分钟再运行浏览器验收。
 
 ## 来源与许可
 
