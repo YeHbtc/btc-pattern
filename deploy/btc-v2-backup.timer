@@ -1,0 +1,11 @@
+# Managed by btc-pattern-v2/scripts/deploy.sh
+[Unit]
+Description=BTC daily market data backup (UTC)
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+RandomizedDelaySec=180
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

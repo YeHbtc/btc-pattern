@@ -1,0 +1,17 @@
+# Managed by btc-pattern-v2/scripts/deploy.sh
+[Unit]
+Description=BTC daily catalog snapshot and Parquet hardlinks
+
+[Service]
+WorkingDirectory=%h/btc-pattern-v2/current
+Environment=BTC_DATA_DIR=%h/btc-pattern-v2/runtime
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+Type=oneshot
+ExecStart=%h/btc-pattern-v2/current/.venv/bin/python ingest.py backup
+TimeoutStartSec=15min
+UMask=0077
+NoNewPrivileges=yes
+Nice=15
+CPUQuota=40%
+MemoryMax=1G
+TasksMax=128

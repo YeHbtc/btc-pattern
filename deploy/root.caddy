@@ -1,0 +1,8 @@
+# Replace the existing app fallback after staging verification.
+handle {
+    reverse_proxy 127.0.0.1:18742 {
+        header_up -Authorization
+        header_up -Cookie
+        flush_interval -1
+    }
+}

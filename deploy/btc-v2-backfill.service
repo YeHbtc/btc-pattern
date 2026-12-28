@@ -1,0 +1,18 @@
+# Managed by btc-pattern-v2/scripts/deploy.sh
+[Unit]
+Description=BTCUSDT spot archive and gap repairs
+
+[Service]
+WorkingDirectory=%h/btc-pattern-v2/current
+Environment=BTC_DATA_DIR=%h/btc-pattern-v2/runtime
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+Type=oneshot
+ExecStartPre=%h/btc-pattern-v2/current/.venv/bin/python -c "import os,shutil,sys; sys.exit(0 if shutil.disk_usage(os.environ['BTC_DATA_DIR']).free >= 2147483648 else 'Less than 2 GiB free; history paused')"
+ExecStart=%h/btc-pattern-v2/current/.venv/bin/python ingest.py backfill --market spot
+TimeoutStartSec=infinity
+UMask=0077
+NoNewPrivileges=yes
+CPUQuota=50%
+MemoryMax=1500M
+TasksMax=128
+Nice=12
