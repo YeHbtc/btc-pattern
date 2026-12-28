@@ -13,7 +13,7 @@ def log(*args): print(*args,flush=True)
 def run(b,mobile=False):
     width=390 if mobile else 1500
     p=b.new_page(viewport={'width':width,'height':844 if mobile else 1050},device_scale_factor=1,is_mobile=mobile,has_touch=mobile,locale='zh-CN')
-    errors=[];res=[];boards=[];digests=set()
+    errors=[];res=[];boards=[];digests={}
     p.on('pageerror',lambda e:errors.append(str(e)))
     def capture(r):
         if '/api/v2/matches' in r.url and r.status==200:res.append(r)
@@ -81,8 +81,14 @@ def run(b,mobile=False):
             return [n.width,n.height,gold,col,h];
         }''')
         assert canv[2]>10 and canv[3]>10,canv
-        assert canv[4] not in digests,('identical graph',itv,mode,index)
-        digests.add(canv[4])
+        # Separate ranking modes can legitimately select the same path. Reused
+        # pixels must always correspond to exactly the same underlying series.
+        pixels=(canv[0],canv[1],canv[4])
+        series=(itv,q,m['bars'],m['future'])
+        if pixels in digests:
+            assert digests[pixels]==series,('unchanged chart for different bars',itv,mode,index)
+            log('same path verified',width,itv,mode,index+1,dt(m['end']))
+        digests[pixels]=series
         assert not errors,errors
         log('OK',width,itv,length,mode,index+1,dt(a),dt(m['end']),m['score'],len(result['matches']),canv)
     try:
