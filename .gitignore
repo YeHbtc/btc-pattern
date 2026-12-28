@@ -47,3 +47,19 @@ venv/
 *.tar*
 # The installer reads this checked-in 2024 seed. Run updates in a separate copy.
 !/btc.sqlite3
+/runtime/
+node_modules/
+web/dist/
+*.tsbuildinfo
+*.nbc
+*.nbi
+
+# Optional local minute snapshot and generated release metadata
+/BTCUSDT-spot-1m.npz
+/REVISION
+
+# Offline data and deployment artifacts stay outside source history
+*.npz
+*.parquet
+*.bundle
+*.jsonl

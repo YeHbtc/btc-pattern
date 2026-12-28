@@ -1,103 +1,50 @@
-# 刻舟求剑 · BTCUSDT 历史走势检索
+# 刻舟求剑 · 币安 BTCUSDT 现货
 
-在币安 BTCUSDT 现货和 U 本位永续市场中，查找与指定时段走势相似的历史片段。选择市场、截止日和最后一根小时线的开盘时间，在表格中点击某个样本，查看它随后 6、24 和 72 小时的表现。所有时间均为 UTC。
+按 **月 K → 周 K → 日 K → 4h → 1h → 15m** 对照当前走势和历史片段。首页自动扫描 27 种长度，默认按价格路径展示一条最相似的完整历史。点击周期卡片换周期，点击下方的历史样本换路径。图中金线右侧展示过去真实发生的行情。相似分和样本上涨比例均不能当作未来概率。
 
-## 离线使用
+## 使用
 
-下载源码并解压，直接在浏览器中打开 `BTC.html`。页面内置 2024 年两个市场各 8,784 根小时线的收盘价，不需要服务器、币安账户或 API 密钥。计算在浏览器本地完成。导入 CSV 后，切换市场或刷新页面会恢复内置行情。
+- 在「刻舟求剑」里调整起止时间、长度与后续根数。支持价格、蜡烛、量价、时间弹性、综合匹配和实验性向量检索。弹性模式先筛选再用动态时间规整细排。可查看各分量差异及样本不足提示。
+- 「历史验证」可逐根揭晓当时的实际后续。滚动验证保留最后 20% 时间段，默认最多使用最近 25 万根，和日常匹配的全历史范围不同。
+- 「数据中心」按六周期列出数据覆盖与缺口，可下载 CSV。分钟底库只参与聚合与校验。收藏保存在本机浏览器，可导出 JSON。
+- 搜索仅用已收盘 K 线，跳过有间断的窗口。候选连同其后续都必须早于查询起点。对照结果不执行任何交易。
 
-仓库中的 `btc.sqlite3` 保存同期完整 K 线，是安装时使用的初始数据库。表名为 `klines`，主键为市场、交易对、周期和开盘时间。时间戳单位为毫秒，价格和数量按原始文本精度保存。运行脚本需要 Python 3.9 或更高版本及标准库中的 SQLite 支持。
+## 本地运行
 
-### 在本地更新行情
-
-建议在独立目录中运行下面的命令，保留仓库中的初始数据库。以下命令从源码目录执行，适用于 Linux 和 macOS。首次运行时使用尚不存在的工作目录。
-
-```sh
-mkdir "$HOME/btc-pattern-local" &&
-cp BTC.html fetch.py refresh.py btc.sqlite3 "$HOME/btc-pattern-local/" &&
-cd "$HOME/btc-pattern-local" &&
-python3 refresh.py --offline
-```
-
-打开工作目录下的 `public/index.html`。以后在同一工作目录中运行 `python3 refresh.py`，从币安公开行情接口补齐自 2024 年起的已收盘小时线并重新生成页面。刷新浏览器即可查看新的行情时间。加上 `--offline` 只读取本机数据。若接口不可用或出现缺口，脚本会报告异常并尽量保留可用的历史快照。两个市场的末根时间可能不同。
-
-也可以在工作目录下单独运行下载脚本。以下示例依次执行离线自测、导出所有现货数据、补充 2023 年永续数据并导出。结束日期不包含在内。
+Linux，建议 Python 3.12 和 Node.js 22.6+。在项目根目录执行下列命令。首次启动使用独立空数据目录，确保不与旧版共用数据库。
 
 ```sh
-python3 fetch.py --self-test
-python3 fetch.py --market spot --csv
-python3 fetch.py --market um --start 2023-01-01 --end 2024-01-01 --csv
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+(cd web && npm ci && npm run build)
+export BTC_DATA_DIR="$PWD/runtime/spot"
+# 独立部署包已带行情快照。纯源码从币安回填。
+if [ -s snapshot.npz ]; then
+  python snapshot.py
+else
+  python snapshot.py --init-only
+  python ingest.py backfill --market spot
+fi
+python -m uvicorn server:app --host 127.0.0.1 --port 18742 --workers 1
 ```
 
-`--csv` 会覆盖对应市场的 `spot.csv` 或 `um.csv`。文件包含该市场数据库中所有已保存的小时线。检查缺失数为零，再在网页中选择相同市场导入。查看 2024 年以前的数据请使用 CSV 导入。在线更新取决于当地网络和币安服务的可用性。
+打开 <http://127.0.0.1:18742/>。公开源码不附带 V2 行情文件。首次回填需要网络和时间，若报告缺口请核对数据中心与日志。持续更新需在另一终端使用相同的环境和目录运行 `python ingest.py daemon`。分钟历史可用 `python ingest.py backfill --market spot` 补齐或用 `python snapshot.py --minutes /path/to/BTCUSDT-spot-1m.npz` 装载另行提供的已校验快照。详情见 [采集与备份](DATA.md) 和 [快照核验记录](docs/coverage.md)。
 
-## 匹配算法
+## 上线与测试
 
-1. 从选定市场取连续的 3、7 或 14 天小时收盘价，默认 7 天，共 168 根。
-2. 用同样长度的窗口遍历历史数据，分别计算对数价格路径的相关系数 `r` 和逐小时对数收益的标准差 `σ`。按距离 `1 − r + 0.2 × |ln(σ历史 / σ查询)|` 从小到大排序，跳过波动接近零的窗口。
-3. 只保留后续 72 小时也早于查询起点的历史窗口。按排名依次选取互不重叠的样本，检查范围包含各自后续 72 小时。后续收益不参与排序。
-4. 把匹配终点的收盘价设为基准，展示后续涨跌幅中位数、上涨次数及第 10 至第 90 百分位区间。图中虚线右侧为历史样本后续路径。
-
-相似度反映形态接近程度，历史上涨频率不能直接解释为未来概率。结果未计入手续费、滑点、杠杆和资金费，也未通过样本外盈利验证。项目不涉及账户和下单操作。
-
-## 部署到 VPS
-
-需要 Linux、`/usr/bin/python3` 3.9 或更高版本、用户主目录和可用的用户级 systemd 会话。安装脚本只监听本机回环地址，不改防火墙，不覆盖已有安装。源码目录和运行目录需分开。
-
-### 首次安装
-
-仅在目标数据机上执行。先检查 `~/btc-pattern` 和同名用户服务是否已有安装。克隆到 `~/btc-pattern-src` 后核对 `install.sh` 和服务配置。
+[V2 部署和回滚](DEPLOY.md) 使用 `bash scripts/deploy.sh`，会在 V1 旁边独立运行。保留旧站、反代配置备份和线上历史数据库。旧版 `install.sh` 只用于首次安装 V1。[旧版手册](docs/legacy-v1.md) 仅供维护旧安装时使用。
 
 ```sh
-git clone https://github.com/YeHbtc/btc-pattern.git "$HOME/btc-pattern-src"
-cd "$HOME/btc-pattern-src"
-sh install.sh
+python -m pip install pytest httpx
+python -m pytest -q
+(cd web && node --experimental-strip-types --test tests/chartModel.test.mjs)
 ```
 
-使用独立部署包时，将 `btc-web.tar.gz` 上传至 VPS，并在压缩包所在目录执行以下命令。克隆源码和解压部署包任选一种方式。
+可选浏览器验收需要已启动的 V2 实例、已加载的本版完整六周期快照、Python Playwright 和 Chromium。先等待初次扫描完成，再运行 `BTC_BASE_URL=http://127.0.0.1:18742/ python scripts/browser_check.py`。默认将截图保存到 runtime/checks。此脚本执行真实的只读匹配请求。
 
-```sh
-tar -xzf btc-web.tar.gz
-cd btc-vps
-sh install.sh
-```
+## 来源与许可
 
-脚本将运行文件复制到 `~/btc-pattern`，安装用户级服务，并在 `127.0.0.1:18741` 提供 `public/` 中的页面。不要把源码目录或数据库目录设置为站点根目录。定时器启用约 30 秒后及每小时第 2 分钟尝试同步行情。源码仓库后续的变动不会自动同步到运行目录。
+行情取自[币安 BTCUSDT 现货公开归档](https://data.binance.vision/)、REST 和 WebSocket。无需 API 密钥。旧版离线示例及其初始库沿用币安公开现货与 U 本位合约数据。上市首笔所在分钟为 2017-08-17 04:00 UTC。自然月从每月 1 日开始，周线从周一开始。未上市时段没有补造价格。原生合格记录缺失时，只使用完整的低周期组补齐。公开数据的使用须遵守来源方条款。
 
-确认用户服务是否可在退出 SSH 后继续运行。
-
-```sh
-loginctl show-user "$(id -un)" -p Linger
-```
-
-如果是 `Linger=no` 且希望无人登录时持续运行，可由管理员为目标服务用户启用 linger。以下命令在目标服务用户会话中执行。
-
-```sh
-sudo loginctl enable-linger "$(id -un)"
-```
-
-### 访问与维护
-
-从个人电脑建立 SSH 隧道，按实际情况替换端口、用户名和主机名。保持终端打开，在浏览器访问 <http://127.0.0.1:18741/>。
-
-```sh
-ssh -N -L 18741:127.0.0.1:18741 -p 22 user@host
-```
-
-在 VPS 上检查服务和更新日志。若同步失败，请核对页面中各自的末根开盘时间。
-
-```sh
-systemctl --user status btc-pattern.service btc-pattern-refresh.timer
-journalctl --user -u btc-pattern-refresh.service -n 30 --no-pager
-```
-
-停用服务并保留历史数据。
-
-```sh
-systemctl --user disable --now btc-pattern-refresh.timer btc-pattern.service
-systemctl --user stop btc-pattern-refresh.service
-```
-
-## 数据来源与许可证
-
-行情来自币安公开接口（现货 api.binance.com、U本位合约 fapi.binance.com），无需 API 密钥；内置数据库为公开 K 线快照。代码以 MIT 许可证开源，见 LICENSE。历史相似不代表未来收益，不构成投资建议。
+项目代码采用 [MIT](LICENSE) 许可。图表使用 [TradingView Lightweight Charts™](https://www.tradingview.com/lightweight-charts/) 和 Apache ECharts。历史重演仅供研究。

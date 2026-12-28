@@ -1,0 +1,21 @@
+# Managed by btc-pattern-v2/scripts/deploy.sh
+[Unit]
+Description=BTC historical pattern research (loopback HTTP)
+After=network.target
+
+[Service]
+WorkingDirectory=%h/btc-pattern-v2/current
+Environment=BTC_DATA_DIR=%h/btc-pattern-v2/runtime
+ExecStart=%h/btc-pattern-v2/current/.venv/bin/python -m uvicorn server:app --host 127.0.0.1 --port 18742 --workers 1 --forwarded-allow-ips 127.0.0.1 --no-access-log
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=25
+CPUQuota=100%
+MemoryHigh=2200M
+MemoryMax=3G
+TasksMax=128
+
+[Install]
+WantedBy=default.target

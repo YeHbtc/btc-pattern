@@ -1,0 +1,19 @@
+# Managed by btc-pattern-v2/scripts/deploy.sh
+[Unit]
+Description=BTCUSDT spot closed bars and live price
+
+[Service]
+WorkingDirectory=%h/btc-pattern-v2/current
+Environment=BTC_DATA_DIR=%h/btc-pattern-v2/runtime
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+ExecStart=%h/btc-pattern-v2/current/.venv/bin/python ingest.py daemon --market spot
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=15
+CPUQuota=60%
+MemoryMax=1G
+TasksMax=128
+
+[Install]
+WantedBy=default.target
