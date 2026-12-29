@@ -3,6 +3,11 @@ export type Bar = number[]
 export type Mapping = 'ratio' | 'vol' | 'raw' | 'percent'
 export type Point = { time: number, candle: Bar, source: Bar, offset: number }
 export type Landmark = { name: string, time: number, sourceTime: number, offset: number, price: number, pct: number, high: boolean }
+export type Sample = {
+  rank:number, selected:boolean, end:number, color:string, closes:{time:number,value:number}[]
+}
+const palette=['#69b9ff','#bd94ff','#84d97b','#ff99ca','#65dfeb','#e1d46a','#8397ff','#ffa088','#9edabf','#dc83ed']
+export function sampleColor(rank:number){return palette[(rank-1)%palette.length]}
 export interface Inputs {
   query: Bar[]
   context: Bar[]
@@ -10,6 +15,7 @@ export interface Inputs {
   future: Bar[]
   actual: Bar[]
   interval: string
+  matches?: {bars?:Bar[],future?:Bar[]}[]
 }
 
 export const last = <T>(x: T[]) => x[x.length - 1]
@@ -49,6 +55,27 @@ function mapped(bar: Bar, f: (price:number) => number) {
   return [bar[0], f(bar[1]), f(bar[2]), f(bar[3]), f(bar[4]), bar[5]]
 }
 
+function marketPrice(mapping: Mapping, anchor: number) {
+  return (price:number) => mapping==='percent' ? (price / anchor - 1) * 100 : price
+}
+
+// A tick belongs to its own layer. Never append it to the brushable candles,
+// the query's volatility estimate or the replay series. A minute snapshot and
+// its live counterpart share the same exchange open time.
+export function projectLive(input: Pick<Inputs,'query'|'interval'|'actual'> & {
+  liveBar?: Bar, preview?: boolean, replay?: boolean
+}, mapping: Mapping): Point|undefined {
+  const {query,interval,liveBar,preview,replay,actual}=input
+  const anchor=last(query)
+  if(replay || actual.length || !liveBar || !anchor || !Number.isFinite(anchor[4]) || anchor[4]<=0)return
+  const [time,open,high,low,close,volume]=liveBar
+  const offset=preview ? 0 : 1
+  if(time!==(preview ? anchor[0] : advance(anchor[0],interval,1)))return
+  if(![time,open,high,low,close,volume].every(Number.isFinite) || volume<0 || low<=0
+    || low>Math.min(open,close) || high<Math.max(open,close))return
+  return {time,source:liveBar,candle:mapped(liveBar,marketPrice(mapping,anchor[4])),offset}
+}
+
 // A compressed slot contains the real OHLC extremes of all source candles within it.
 // Expanded paths retain sparse candles, never inserting fictitious candles.
 function compress(bars: Bar[], slot: (i:number) => number, price: (x:number) => number, isFuture = false) {
@@ -65,20 +92,15 @@ function compress(bars: Bar[], slot: (i:number) => number, price: (x:number) => 
   return points
 }
 
-export function project(input: Inputs, mapping: Mapping, stretch: boolean) {
-  const { query, context, actual, history, future, interval } = input
-  const end = last(query)?.[0] ?? 0, q = last(query)?.[4] || 1, h = last(history)?.[4] || 1
-  const percent = mapping === 'percent'
-  const mainPrice = (p:number) => percent ? (p / q - 1) * 100 : p
-  const hs = logStd(history), qs = logStd(query)
+// Use exactly the same compression, close anchor and future slot rules for a
+// sample regardless of whether it is selected as candles or drawn as a line.
+function historyPath(query:Bar[], interval:string, history:Bar[], future:Bar[], mapping:Mapping, stretch:boolean, qs:number) {
+  const end=last(query)?.[0] ?? 0, q=last(query)?.[4] || 1, h=last(history)?.[4] || 1
+  const mainPrice=marketPrice(mapping,q)
+  const hs=mapping==='vol'?logStd(history):0
   const ratio = hs > 1e-10 && qs > 1e-10 ? qs / hs : 1
   const exponent = mapping === 'vol' ? ratio : 1
   const historyPrice = (p:number) => mapping === 'raw' ? p : mainPrice(q * Math.pow(p / h, exponent))
-  const anchor = mainPrice(q)
-  const prefix = context.filter(b => b[0] < (query[0]?.[0] ?? 0))
-  const candles = [...prefix, ...query]
-  const now = compress([...candles, ...actual], i => i < candles.length ? candles[i][0] : actual[i-candles.length][0], mainPrice)
-  const grid = now.map(pt => pt.time)
   const match = !query.length ? [] : compress(history, i => {
     const slot = history.length > 1 ? Math.round(i / (history.length - 1) * (query.length - 1)) : query.length - 1
     return query[slot][0]
@@ -88,7 +110,39 @@ export function project(input: Inputs, mapping: Mapping, stretch: boolean) {
     return advance(end, interval, Math.max(1, Math.round((i + 1) * duration / future.length)))
   }
   const next = match.length ? compress(future, futureTime, historyPrice, true) : []
-  if (next.length) {
+  return {match,next,exponent,duration:next.length?duration:0,historyPrice,futureTime}
+}
+
+export function project(input: Inputs, mapping: Mapping, stretch: boolean) {
+  const { query, context, actual, history, future, interval, matches=[] } = input
+  const end = last(query)?.[0] ?? 0, q = last(query)?.[4] || 1, h = last(history)?.[4] || 1
+  const mainPrice = marketPrice(mapping,q)
+  const anchor = mainPrice(q)
+  const prefix = context.filter(b => b[0] < (query[0]?.[0] ?? 0))
+  const candles = [...prefix, ...query]
+  const now = compress([...candles, ...actual], i => i < candles.length ? candles[i][0] : actual[i-candles.length][0], mainPrice)
+  const grid = now.map(pt => pt.time)
+  const qs=mapping==='vol'?logStd(query):0
+  const chosen=historyPath(query,interval,history,future,mapping,stretch,qs)
+  const {match,next,exponent,historyPrice,futureTime}=chosen
+  let duration=chosen.duration
+  const samples:Sample[]=[]
+  if(match.length){
+    const endTime=last(history)[0]
+    let active=matches.findIndex(r=>r.bars===history)
+    if(active<0)active=matches.findIndex(r=>r.bars?.length && last(r.bars)[0]===endTime && r.bars[0][0]===history[0][0])
+    samples.push({rank:active<0?1:active+1,selected:true,end:endTime,color:'#f8b85a',closes:[]})
+    for(let i=0;active>=0 && i<matches.length && samples.length<10;i++){
+      const {bars,future:after}=matches[i]
+      if(i===active || !bars?.length)continue
+      const path=historyPath(query,interval,bars,after??[],mapping,stretch,qs)
+      duration=Math.max(duration,path.duration)
+      samples.push({rank:i+1,selected:false,end:last(bars)[0],color:sampleColor(i+1),
+        closes:[...path.match,...path.next].map(p=>({time:p.time,value:p.candle[4]}))})
+    }
+    samples.sort((a,b)=>a.rank-b.rank)
+  }
+  if (duration) {
     const times = new Set(grid)
     for (let i = 1; i <= duration; i++) times.add(advance(end, interval, i))
     grid.splice(0, grid.length, ...Array.from(times).sort((a, b) => a-b))
@@ -116,5 +170,5 @@ export function project(input: Inputs, mapping: Mapping, stretch: boolean) {
     annotate('破前高', future.findIndex(b => b[2] > upper), true)
     annotate('破前低', future.findIndex(b => b[3] < lower), false)
   }
-  return { anchor, exponent, now, match, next, grid, end, prefix:prefix.length, candles, levels }
+  return { anchor, exponent, now, match, next, grid, end, prefix:prefix.length, candles, levels, samples }
 }

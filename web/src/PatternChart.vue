@@ -15,19 +15,20 @@ const chartViews=new Map<string,ReturnType<typeof chartDefaults>>()
 import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRefs, watch } from 'vue'
 import {
   createChart, CandlestickSeries, ColorType, CrosshairMode, HistogramSeries, LineSeries, LineStyle,
-  PriceScaleMode, createSeriesMarkers, type Time, type IChartApi, type ISeriesApi, type UTCTimestamp,
+  PriceScaleMode, createSeriesMarkers, type Time, type IChartApi, type ISeriesApi, type IPriceLine, type UTCTimestamp,
 } from 'lightweight-charts'
 import { Camera, ChevronLeft, Maximize2, Minimize2, MoveHorizontal, RotateCcw, ZoomIn, ZoomOut, Check, X } from 'lucide-vue-next'
-import { last, project, endingWindow, type Bar, type Point, type Landmark } from './chartModel'
-import { dt as date } from './api'
+import { last, project, projectLive, endingWindow, type Bar, type Point, type Landmark, type Sample } from './chartModel'
+import { dt as date, type Dict } from './api'
 
 const props = withDefaults(defineProps<{
   query: Bar[], history?: Bar[], future?: Bar[], actual?: Bar[], context?: Bar[], interval: string, replay?: boolean
-  fixedLength?:number, stateKey?:string
-}>(), { history:()=>[], future:()=>[], actual:()=>[], context:()=>[], replay:false })
+  fixedLength?:number, stateKey?:string, liveBar?:Bar, preview?:boolean, readOnly?:boolean, matches?:Dict[]
+}>(), { history:()=>[], future:()=>[], actual:()=>[], context:()=>[], matches:()=>[], replay:false })
 const emit = defineEmits<{
   select:[range:{start:number,end:number,length:number}],
   focusRange:[range:{from:number,to:number}],
+  choose:[index:number],
   loadEarlier:[]
 }>()
 const canLoad = !!getCurrentInstance()?.vnode.props?.onLoadEarlier
@@ -53,10 +54,15 @@ const startIx = ref(-1), endIx = ref(-1), spanStart = ref(0), spanEnd = ref(0)
 const imageWarning = ref('')
 const hasMatch = computed(() => !!props.history.length)
 const dual = computed(()=>split.value && showCurrent.value && showHistory.value && hasMatch.value)
-const elastic = computed(()=>hasMatch.value && props.history.length !== props.query.length)
+const elastic = computed(()=>hasMatch.value && (props.history.length !== props.query.length ||
+  props.matches.some(r=>r.bars?.length && r.bars.length!==props.query.length)))
 const model = computed(()=>project(props, mapping.value, stretch.value && elastic.value))
+const selectedRank=computed(()=>model.value.samples.find(s=>s.selected)?.rank)
+const live = computed(()=>showCurrent.value && !props.readOnly ? projectLive(props,mapping.value) : undefined)
+const locked = computed(()=>props.preview || props.readOnly)
 const recent = computed(()=>cursor.value ?? last(model.value.now)?.time ?? model.value.end)
-const atMarket = computed(()=>model.value.now.find(b=>b.time===recent.value)?.source)
+const atMarket = computed(()=>model.value.now.find(b=>b.time===recent.value)?.source ??
+  (live.value?.time===recent.value ? live.value.source : undefined))
 const atHistorical = computed(()=>model.value.match.find(b=>b.time===recent.value) ?? model.value.next.find(b=>b.time===recent.value))
 const hover = computed(()=>showCurrent.value && atMarket.value || (showHistory.value && atHistorical.value?.source))
 const brush = computed(()=>{
@@ -77,8 +83,18 @@ const validFocus = computed(()=>!!brush.value && brush.value.from>=1 && brush.va
 let chart:IChartApi|undefined
 let current:ISeriesApi<'Candlestick'>|undefined, volume:ISeriesApi<'Histogram'>|undefined
 let grid:ISeriesApi<'Line'>|undefined
+const curves=new Map<number,ISeriesApi<'Line'>>()
+let paintLive:(()=>void)|undefined
 let ro:ResizeObserver|undefined, request=0, oldOverflow='', activePointer:number|undefined
-const green='#22cbaa', red='#ef6473', gold='#f8b85a', amber='rgba(234,158,66,0.65)'
+const green='#22cbaa', red='#ef6473', gold='#f8b85a', amber='rgba(234,158,66,0.65)', snapshot='#94c6ff'
+
+function emphasize(sample:Sample,on:boolean){
+  curves.get(sample.rank)?.applyOptions({color:on?sample.color:sample.color+'99',lineWidth:on?2:1})
+}
+function choose(sample:Sample){
+  if(sample.selected)overlayCandles.value=true
+  else emit('choose',sample.rank-1)
+}
 
 function locate(){
   if(!chart) return
@@ -129,18 +145,65 @@ function reveal(landmark:Landmark){
   schedule()
 }
 
+// The live series always belongs to the query pane and shares its price scale.
+// Only the one forming candle and volume column change on a tick. The snapshot,
+// chart viewport, time grid and historical series stay untouched.
+function attachLive(c:IChartApi,source:ISeriesApi<'Candlestick'>){
+  const forming=c.addSeries(CandlestickSeries,{
+    priceFormat:source.options().priceFormat,priceLineVisible:false,lastValueVisible:false,
+    upColor:'rgba(34,203,170,.42)',downColor:'rgba(239,100,115,.42)',
+    wickUpColor:green,wickDownColor:red,borderUpColor:green,borderDownColor:red,
+  })
+  const quantity=showVolume.value ? c.addSeries(HistogramSeries,{
+    priceScaleId:'volume',priceFormat:{type:'volume'},lastValueVisible:false,priceLineVisible:false,
+  }) : undefined
+  const marker=createSeriesMarkers(forming,[],{zOrder:'aboveSeries'})
+  let priceLine:IPriceLine|undefined, lastTime:number|undefined, lastColor:string|undefined
+  return ()=>{
+    const p=live.value
+    if(lastTime!=null && p?.time!==lastTime){
+      marker.setMarkers([])
+      forming.setData([])
+      quantity?.setData([])
+      if(priceLine)source.removePriceLine(priceLine)
+      priceLine=undefined; lastTime=undefined; lastColor=undefined
+      schedule()
+    }
+    if(!p)return
+    const up=p.source[4]>=p.source[1],color=up?green:red
+    forming.update(candle(p))
+    quantity?.update({time:utc(p.time),value:p.source[5],color:up?'rgba(34,203,170,.6)':'rgba(239,100,115,.6)'})
+    const price=p.candle[4]
+    if(priceLine)priceLine.applyOptions({price,color})
+    else priceLine=source.createPriceLine({price,color,title:'现价',lineStyle:LineStyle.Dashed,lineWidth:1,axisLabelVisible:true})
+    if(color!==lastColor){
+      marker.setMarkers([{time:utc(p.time),position:'aboveBar',shape:'circle',color,text:'形成中',size:.55}])
+      lastColor=color
+    }
+    lastTime=p.time
+    schedule()
+  }
+}
+function updateLive(){
+  if(!paintLive && chart && current && live.value)paintLive=attachLive(chart,current)
+  paintLive?.()
+}
 function updateActual(){
   const m=model.value
   grid?.setData(m.grid.map(t=>({time:utc(t)})))
-  current?.setData(m.now.map(candle))
-  volume?.setData(m.now.map(p=>({time:utc(p.time),value:p.source[5],color:p.source[4]>=p.source[1]?'rgba(34,203,170,.33)':'rgba(239,100,115,.33)'})))
+  const isSnapshot=(p:Point)=>props.preview && p.time===m.end
+  current?.setData(m.now.map(p=>isSnapshot(p)
+    ? {...candle(p),color:'rgba(148,198,255,.2)',wickColor:snapshot,borderColor:snapshot} : candle(p)))
+  volume?.setData(m.now.map(p=>({time:utc(p.time),value:p.source[5],color:isSnapshot(p)
+    ? 'rgba(148,198,255,.25)' : p.source[4]>=p.source[1]?'rgba(34,203,170,.33)':'rgba(239,100,115,.33)'})))
   schedule()
 }
 function rebuild(keepView=false){
   if (!host.value) return
   const prev=keepView ? chart?.timeScale().getVisibleLogicalRange() : null
   chart?.remove()
-  chart=undefined; current=undefined; volume=undefined; grid=undefined
+  curves.clear()
+  chart=undefined; current=undefined; volume=undefined; grid=undefined; paintLive=undefined
   cursor.value=undefined; pointed.value=undefined; drawing.value=false
   startIx.value=endIx.value=-1
   if(!props.query.length) return
@@ -170,18 +233,29 @@ function rebuild(keepView=false){
   })
   // Whitespace keeps historical-only, hidden layers and replay frames on the same timeline.
   grid=chart.addSeries(LineSeries,{...common,visible:false})
+  const historical={...common,priceScaleId:originalAxis?'left':'right'}
+  const pane=dual.value ? 1 : 0
+  // Draw alternatives first so neither the query nor the selected candles
+  // are obscured. Each line spans the match and its own historical follow-up.
+  if(showHistory.value){
+    for(const sample of m.samples){
+      if(sample.selected)continue
+      const curve=chart.addSeries(LineSeries,{...historical,color:sample.color+'99',lineWidth:1,crosshairMarkerVisible:false},pane)
+      curve.setData(sample.closes.map(p=>({time:utc(p.time),value:p.value})))
+      curves.set(sample.rank,curve)
+    }
+  }
   if(showCurrent.value){
     if(showVolume.value){
       volume=chart.addSeries(HistogramSeries,{priceScaleId:'volume',priceFormat:{type:'volume'},lastValueVisible:false,priceLineVisible:false})
       volume.priceScale().applyOptions({scaleMargins:{top:.83,bottom:.015}})
     }
     current=chart.addSeries(CandlestickSeries,{...common,upColor:green,downColor:red,wickUpColor:green,wickDownColor:red,borderVisible:false})
-    current.createPriceLine({price:m.anchor, color:green, lineWidth:1,lineStyle:LineStyle.Dotted,axisLabelVisible:true,title:''})
+    current.createPriceLine({price:m.anchor, color:props.preview?snapshot:green, lineWidth:1,lineStyle:LineStyle.Dotted,
+      axisLabelVisible:true,title:props.preview?'快照':''})
   }
   updateActual()
   if(showHistory.value && m.match.length){
-    const historical={...common,priceScaleId:originalAxis?'left':'right'}
-    const pane=dual.value ? 1 : 0
     const shade=dual.value || !showCurrent.value ? '#ecac63' : amber
     if (overlayCandles.value){
       const old=chart.addSeries(CandlestickSeries,{...historical,upColor:'transparent',downColor:shade,
@@ -204,6 +278,7 @@ function rebuild(keepView=false){
       chart.priceScale('right',1).applyOptions({...scales,scaleMargins:{top:.09,bottom:.09}})
     }
   }
+  updateLive()
   chart.subscribeCrosshairMove(p=>{cursor.value=p.time==null?undefined:Number(p.time)*1000})
   chart.timeScale().subscribeVisibleLogicalRangeChange(schedule)
   if(prev) chart.timeScale().setVisibleLogicalRange(prev)
@@ -212,6 +287,7 @@ function rebuild(keepView=false){
 }
 function cancelSelect(){drawing.value=false;startIx.value=endIx.value=-1;activePointer=undefined}
 function toggleSelect(){
+  if(locked.value)return
   if (drawing.value) return cancelSelect()
   if(!showCurrent.value){showCurrent.value=true;nextTick(()=>{drawing.value=true})}
   else drawing.value=true
@@ -233,13 +309,13 @@ function drag(e:PointerEvent){
 }
 function confirm(){
   const cut=windowAtEnd.value
-  if(!cut) return
+  if(locked.value || !cut) return
   emit('select',cut)
   cancelSelect()
 }
 function focusSelection(){
   const cut=brush.value
-  if(!cut || !validFocus.value) return
+  if(locked.value || !cut || !validFocus.value) return
   emit('focusRange',{from:cut.from,to:cut.to})
   cancelSelect()
 }
@@ -255,9 +331,12 @@ function save(){
   pen.scale(scale,scale)
   pen.fillStyle='#e6edf4';pen.font='bold 14px sans-serif'
   const maxWidth=output.width/scale-20
-  pen.fillText('BTCUSDT · '+props.interval+'   '+date(model.value.end)+' 北京时间',10,22,maxWidth)
+  pen.fillText('BTCUSDT · '+props.interval+'   '+(props.preview?'匹配快照 ':'')+date(model.value.end)+' 北京时间',10,22,maxWidth)
   pen.font='12px sans-serif';pen.fillStyle=gold
-  pen.fillText(showHistory.value&&props.history.length?'历史对照  '+date(props.history[0][0])+' 北京时间 · 右侧为历史后续':'查询行情',10,44,maxWidth)
+  const legend=showHistory.value&&props.history.length
+    ? '历史 '+model.value.samples.length+' 段 · 金色 #'+selectedRank.value+' · '+date(props.history[0][0])+' 北京时间 · 右侧为历史后续'
+    : '查询行情'
+  pen.fillText(legend+(live.value?' · 形成中 '+fmt(live.value.source[4])+' USDT':''),10,44,maxWidth)
   if(divider.value>=0){
     pen.strokeStyle='#8597a9';pen.setLineDash([5,4]);pen.beginPath()
     pen.moveTo(divider.value,62);pen.lineTo(divider.value,output.height/scale-28);pen.stroke()
@@ -275,9 +354,17 @@ function key(e:KeyboardEvent){
   if(drawing.value) cancelSelect()
   else if(expanded.value) toggleSize()
 }
-watch(()=>[props.query,props.context,props.history,props.future,props.interval],()=>rebuild(),{flush:'post'})
-watch([mapping,showHistory,showCurrent,showVolume,overlayCandles,split,log,stretch],()=>rebuild(true),{flush:'post'})
+watch(selectedRank,()=>{overlayCandles.value=true})
+watch(()=>[props.query,props.context,stretch.value,props.history,props.future,props.matches,props.interval,
+  props.preview,props.replay,props.readOnly,mapping.value,showHistory.value,showCurrent.value,
+  showVolume.value,overlayCandles.value,split.value,log.value] as const,
+  ([q,context,scale],[previous,oldContext,oldScale])=>{
+    // Switching the selected rank only changes the rendering, not the window.
+    const sameQuery=q===previous || (props.preview && q[0]?.[0]===previous[0]?.[0])
+    rebuild(sameQuery && context===oldContext && scale===oldScale)
+  },{flush:'post'})
 watch(()=>props.actual,updateActual,{deep:true,flush:'post'})
+watch(live,updateLive,{flush:'post'})
 onMounted(()=>{
   rebuild()
   ro=new ResizeObserver(()=>{
@@ -313,13 +400,26 @@ onBeforeUnmount(()=>{
       </div>
       <div class="pc-row">
         <button v-if="canLoad" title="加载更早的行情" @click="emit('loadEarlier')"><ChevronLeft :size="14"/>更早</button>
-        <button :aria-pressed="drawing" :disabled="!query.length" @click="toggleSelect"><MoveHorizontal :size="15"/>框选</button>
+        <button :aria-pressed="drawing" :disabled="!query.length||locked" :title="locked?'切回已收盘匹配后可框选':undefined" @click="toggleSelect"><MoveHorizontal :size="15"/>框选</button>
         <button title="放大" aria-label="放大" @click="zoom(.72)"><ZoomIn :size="16"/></button>
         <button title="缩小" aria-label="缩小" @click="zoom(1.35)"><ZoomOut :size="16"/></button>
         <button title="还原视野" aria-label="还原视野" @click="reset"><RotateCcw :size="15"/></button>
         <button title="保存图表" aria-label="保存图表" @click="save"><Camera :size="16"/></button>
         <button :title="expanded?'退出全屏':'全屏'" aria-label="全屏切换" @click="toggleSize"><component :is="expanded?Minimize2:Maximize2" :size="16"/></button>
       </div>
+    </div>
+    <div v-if="showHistory&&model.samples.length" class="pc-samples" role="group" aria-label="历史样本图例">
+      <span class="pc-count">{{model.samples.length}} 个历史样本</span>
+      <div class="pc-ranks">
+        <button v-for="s in model.samples" :key="s.rank" type="button" :data-rank="s.rank"
+          :class="s.selected?'pc-selected':'pc-curve'" :style="{'--sample':s.color}" :aria-pressed="s.selected"
+          :title="'历史 #'+s.rank+' · '+date(s.end)+' 北京时间'" :aria-label="'选择历史样本第 '+s.rank+' 名'"
+          @mouseenter="emphasize(s,true)" @mouseleave="emphasize(s,false)" @focus="emphasize(s,true)" @blur="emphasize(s,false)"
+          @click="choose(s)">
+          <i :class="{stick:s.selected&&overlayCandles}"></i>{{s.rank}}
+        </button>
+      </div>
+      <span class="pc-key">金色 #{{selectedRank}} {{overlayCandles?'蜡烛':'折线'}}<template v-if="model.samples.length>1"> · 其余 {{model.samples.length-1}} 条收盘价曲线</template></span>
     </div>
     <div v-if="drawing" class="pc-brush-info">
       <template v-if="brush">
@@ -333,14 +433,21 @@ onBeforeUnmount(()=>{
       <button @click="cancelSelect"><X :size="15"/>取消</button>
     </div>
     <div v-else class="pc-readout">
+      <span v-if="preview&&showCurrent&&recent===model.end" class="pc-snapshot">匹配快照</span>
+      <span v-else-if="live&&recent===live.time" :class="live.source[4]>=live.source[1]?'up':'down'">形成中</span>
       <span v-if="hover">{{date(hover[0])}} 北京时间</span>
       <template v-if="hover">
         <span v-if="!showCurrent||!atMarket" class="pc-amber">历史原价</span>
-        <span v-for="(label,i) in ['开','高','低','收']" :key="label">{{label}} <b :class="hover[4]>=hover[1]?'up':'down'">{{fmt(hover[i+1])}}</b></span>
+        <span v-for="(label,i) in ['开','高','低',live&&hover===live.source?'现':'收']" :key="label">{{label}} <b :class="hover[4]>=hover[1]?'up':'down'">{{fmt(hover[i+1])}}</b></span>
         <span v-if="showVolume">量 <b>{{fmt(hover[5])}}</b></span>
       </template>
       <span v-if="atHistorical&&showHistory&&showCurrent&&atMarket" class="pc-amber">历史 {{date(atHistorical.source[0])}} · {{fmt(atHistorical.source[4])}}</span>
       <span v-if="atHistorical&&showHistory" class="pc-amber">映射 {{cash(atHistorical.candle[4])}}</span>
+    </div>
+    <div v-if="live&&!drawing" class="pc-live" :class="live.source[4]>=live.source[1]?'up':'down'">
+      <strong>形成中</strong><span>{{date(live.time)}} 北京时间</span>
+      <span v-for="(label,i) in ['开','高','低','现价']" :key="label">{{label}} <b>{{fmt(live.source[i+1])}}</b></span>
+      <span v-if="showVolume">量 <b>{{fmt(live.source[5])}}</b></span>
     </div>
     <div class="pc-stage">
       <div ref="host" class="pc-host"></div>
@@ -365,10 +472,10 @@ onBeforeUnmount(()=>{
         <span v-if="pointed"><b>{{pointed.name}}</b> {{date(pointed.sourceTime)}} 北京时间 · 历史实际 {{pct(pointed.pct)}}</span>
         <span v-if="mapping==='vol'">对数波幅 × {{model.exponent.toFixed(2)}}，统计保留原值</span>
         <span v-if="mapping==='raw'&&!dual&&showCurrent">左轴为历史原价，右轴为查询价格</span>
-        <span v-if="elastic">历史 {{history.length}} 根对齐查询 {{query.length}} 根，压缩时合并蜡烛</span>
+        <span v-if="elastic">各段对齐查询 {{query.length}} 根，压缩时合并蜡烛</span>
         <span v-if="replay&&actual.length">已揭晓 {{actual.length}} 根</span>
         <span v-if="imageWarning">{{imageWarning}}</span>
-        <span>金色为历史走势，虚线右侧不代表预测。时间均为北京时间。</span>
+        <span>金色为选中样本。虚线右侧的历史后续不代表预测。时间均为北京时间。</span>
       </div>
     </div>
     <div class="pc-attribution"><a href="https://www.tradingview.com/" rel="noopener noreferrer" target="_blank">TradingView Lightweight Charts™ © 2026 TradingView, Inc.</a></div>
@@ -390,10 +497,26 @@ onBeforeUnmount(()=>{
 .pc .pc-layer[aria-pressed=true]{opacity:1}
 .pc-now,.pc-old{height:9px;width:9px;border-radius:2px;background:var(--p-up)}
 .pc-old{background:var(--p-gold)}
+.pc-samples,.pc-ranks{display:flex;align-items:center;flex-wrap:wrap}
+.pc-samples{padding-top:8px;gap:6px 12px;font-size:11px}
+.pc-ranks{gap:3px}
+.pc-samples button{gap:5px;padding:0 6px;min-height:26px;background:transparent;border-color:transparent}
+.pc-samples button.pc-selected[aria-pressed=true]{color:var(--p-gold);background:#312923;border-color:#775630}
+.pc-samples .pc-curve:hover,.pc-samples .pc-curve:focus-visible{color:var(--sample);border-color:var(--sample)}
+.pc-samples i{display:block;position:relative;width:12px;height:2px;background:var(--sample)}
+.pc-samples i.stick{width:6px;height:9px;margin-inline:3px}
+.pc-samples i.stick:before{content:'';position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--sample)}
+.pc-key{color:var(--p-muted)}
 .pc-readout,.pc-brush-info{min-height:40px;padding:7px 0;gap:3px 12px;color:var(--p-muted);font-size:11px;box-sizing:border-box}
 .pc-brush-info{color:#62d9c1}
 .pc-readout b{font-weight:500}
-.pc-readout .up{color:var(--p-up)}.pc-readout .down{color:#ef6473}
+.pc .up{color:var(--p-up)}.pc .down{color:#ef6473}
+.pc-snapshot{color:#94c6ff}
+.pc-live{display:flex;flex-wrap:wrap;align-items:center;gap:3px 12px;font-size:11px;margin:0 0 8px}
+.pc-live strong{border:1px dashed currentColor;border-radius:4px;padding:0 5px;font-weight:600}
+.pc-live span{white-space:nowrap;color:var(--p-muted)}
+.pc-live b{font-weight:500;color:var(--p-fg)}
+.pc-live.up b{color:var(--p-up)}.pc-live.down b{color:#ef6473}
 .pc-amber{color:var(--p-gold)}
 .pc-stage{position:relative;isolation:isolate;flex:1 0 auto;min-height:260px;height:clamp(325px,36vw,440px)}
 .pc.dual .pc-stage{height:clamp(455px,49vw,595px)}
@@ -417,6 +540,9 @@ onBeforeUnmount(()=>{
 .pc-attribution a{color:#8091a5;text-decoration:none}
 @media(max-width:720px){
 .pc-row{gap:4px}.pc button,.pc select{padding-inline:6px;font-size:11px;min-height:32px}
+.pc-samples{gap:4px 9px}
+.pc-ranks{order:3;width:100%;display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}
+.pc-ranks button{border-color:var(--p-edge)}
 .pc-readout{min-height:54px;gap:2px 9px;font-size:10px}
 .pc-stage{height:320px}
 .pc-events{display:flex;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;padding-bottom:5px}

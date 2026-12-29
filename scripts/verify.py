@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+from urllib.error import HTTPError
 import sys
 from time import monotonic, sleep
 from urllib.request import Request, urlopen
@@ -23,7 +24,57 @@ def check(rows, revision):
         raise ValueError(f"缺少周期 {set(PERIODS) - ready}")
 
 
-def verify(base, revision):
+def verify_live(base, api):
+    # Require two different exchange timestamps, not two reads of one quote.
+    seen = set()
+    deadline = monotonic() + 45
+    with urlopen(base.rstrip("/")+"/api/v2/events", timeout=22) as stream:
+        for line in stream:
+            if monotonic() > deadline:
+                break
+            if not line.startswith(b"data: "):
+                continue
+            q = json.loads(line[6:]).get("quote")
+            if (q and q.get("price",0)>0 and set(q.get("bars",{}))==set(PERIODS)
+                    and all(k in q for k in ("change24","volume24","high24","low24"))):
+                seen.add(q["time"])
+                if len(seen)>1:
+                    break
+    if len(seen)<2:
+        raise ValueError("未收到连续的现货报价、24 小时行情与六根未收盘 K 线")
+    print("SSE", sorted(seen), "24h + 6 live bars")
+    for iv, length in PERIODS.items():
+        deadline = monotonic()+100
+        while True:
+            started = monotonic()
+            try:
+                result = api("matches", {"interval": iv, "preview": True})
+                while result.get("pending") and monotonic()<deadline:
+                    sleep(.25)
+                    result = api("matches/"+result["id"])
+                break
+            except HTTPError as exc:
+                if exc.code!=422 or monotonic()>=deadline:
+                    raise
+                reason = json.load(exc)["detail"]
+                print(iv, reason)
+                if not any(t in reason for t in ("分钟","同步")):
+                    raise
+                sleep(8)
+        info = result["preview"]
+        query = result["query"]
+        closed = api(f"klines?interval={iv}&end={int(query[-1][0])-1}&limit={length-1}")["bars"]
+        if (info["cutoff"]!=query[-1][0]+info["minutes"]*60000
+                or not 0<info["minutes"]<info["total_minutes"]
+                or len(query)!=length or result["options"]["count"]!=10 or not 1<=len(result["matches"])<=10
+                or [r[0] for r in query[:-1]]!=[r[0] for r in closed]
+                or any(m["future"][-1][0]>=query[0][0] for m in result["matches"])):
+            raise ValueError(f"{iv} 实时预览与已收盘窗口不一致")
+        print(iv, "progress", info["minutes"], "/", info["total_minutes"], "excluded", info["excluded"],
+              "matches", len(result["matches"]), "elapsed", round(monotonic()-started,2), "s")
+
+
+def verify(base, revision, live=False):
     def api(path, params=None):
         body = json.dumps(params).encode() if params is not None else None
         req = Request(base.rstrip("/") + "/api/v2/" + path, body, {"Content-Type": "application/json"})
@@ -47,7 +98,7 @@ def verify(base, revision):
                 or result["options"]["length"] != length
                 or result["options"]["horizon"] != HORIZONS[iv]
                 or [r[0] for r in result["query"]] != [r[0] for r in bars]
-                or not result["matches"]
+                or result["options"]["count"]!=10 or not 1<=len(result["matches"])<=10
                 or any(len(m["future"]) != HORIZONS[iv] or m["future"][-1][0] >= bars[0][0]
                        for m in result["matches"])):
             raise ValueError(f"{iv} K 线与历史匹配校验失败")
@@ -62,9 +113,11 @@ def verify(base, revision):
     if (board["error"] or board["pending"] or len(rows) != len(PERIODS)
             or {r["interval"] for r in rows} != set(PERIODS)
             or any(r["market"] != "spot" or r["length"] != PERIODS[r["interval"]]
-                   or r["horizon"] != HORIZONS[r["interval"]] for r in rows)):
+                   or r["horizon"] != HORIZONS[r["interval"]] or not 1<=r["count"]<=10 for r in rows)):
         raise ValueError("自动扫描未覆盖现货六周期")
     print("自动扫描已覆盖全部六个周期")
+    if live:
+        verify_live(base, api)
 
 
 if __name__ == "__main__":
@@ -72,9 +125,10 @@ if __name__ == "__main__":
     parser.add_argument("base", nargs="?", default="http://127.0.0.1:18742")
     parser.add_argument("--health", action="store_true", help="Only inspect a data-status JSON from stdin")
     parser.add_argument("--revision", default=None)
+    parser.add_argument("--live", action="store_true", help="Also verify real-time updates and intrabar search")
     args = parser.parse_args()
     revision = args.revision or (Path(__file__).resolve().parent.parent / "REVISION").read_text().strip()
     if args.health:
         check(json.load(sys.stdin), revision)
     else:
-        verify(args.base, revision)
+        verify(args.base, revision, args.live)

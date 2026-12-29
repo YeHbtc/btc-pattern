@@ -120,6 +120,8 @@ class Scanner:
             if not entry['count'] or itv not in WINDOWS:
                 continue
             stamp = ':'.join(str(entry.get(k)) for k in ('last_time','count','gaps','updated_at'))
+            # Changing display depth invalidates summaries, not prior top-score calibration.
+            stamp += f':top{engine.DEFAULT_COUNT}'
             n = WINDOWS[itv][0]
             if entry['count'] < 2*n+horizon(n):
                 continue
@@ -144,7 +146,7 @@ class Scanner:
             if len(a)==0 or int(a[-1,0])!=int(stamp.split(':')[0]):
                 return
             opts = dict(market=m,target=m,interval=itv,mode='price',length=n,
-                        count=20,horizon=horizon(n),end=int(a[-1,0]),min_score=0)
+                        count=engine.DEFAULT_COUNT,horizon=horizon(n),end=int(a[-1,0]),min_score=0)
             with self.db() as conn:
                 scores = conn.execute('SELECT time,score FROM scores WHERE key=? ORDER BY time DESC LIMIT 2000',(key,)).fetchall()
             calib = [dict(query_end=t, score=s) for t,s in scores]

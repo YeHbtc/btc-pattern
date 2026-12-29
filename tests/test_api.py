@@ -83,6 +83,7 @@ def test_status_and_scanner(client):
     for row in board['rows']:
         assert row['market']=='spot' and row['interval'] in PERIODS
         assert (row['length'],row['horizon']) == FIXED[row['interval']]
+        assert 1<=row['count']<=10
         assert row['rare'] == (row['count']<10)
         assert row['end']<row['query_end']
         assert row['interval'] in row['consensus']['intervals']
@@ -123,6 +124,7 @@ def test_scan_queue_omits_legacy_and_outdated_cache(tmp_path):
 
 def test_http_defaults_and_legacy_length(client):
     r=resolve(client,client.post(API+'/matches',json={'interval':'1h'}))
+    assert r['options']['count']==10 and 1<=len(r['matches'])<=10
     assert len(r['query'])==336 and len(r['matches'][0]['future'])==72
     v=resolve(client,client.get(API+'/validation?interval=1d'))
     assert (v['options']['length'],v['options']['horizon'])==FIXED['1d']

@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 
-from engine import Search, _context, _pct, _rounded, beijing_time, closed, continuous, horizons
+from engine import DEFAULT_COUNT, Search, _context, _pct, _rounded, beijing_time, closed, continuous, horizons
 
 
 def _bootstrap(difference, block):
@@ -93,7 +93,7 @@ def validate(query_series, history_series, opts):
     a = closed(query_series, opts)
     n, h = int(opts['length']), int(opts['horizon'])
     interval = opts['interval']
-    requested = int(opts.get('count', 20))
+    requested = int(opts.get('count', DEFAULT_COUNT))
     samples = int(opts.get('samples', 40))
     hs = horizons(interval, h)
     split = max(n-1, int(.8*len(a)))

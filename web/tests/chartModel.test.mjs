@@ -1,7 +1,7 @@
 // Node 22.6+ with: node --experimental-strip-types --test tests/chartModel.test.mjs
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {advance, endingWindow, last, project} from '../src/chartModel.ts'
+import {advance, endingWindow, last, project, projectLive, sampleColor} from '../src/chartModel.ts'
 import {bjtDay, bjtHeatmap, dt, inputDate, utc} from '../src/api.ts'
 
 const hour = 3600000
@@ -94,4 +94,129 @@ test('fixed brush matches up to the right edge without crossing gaps or shorteni
   assert.equal(endingWindow(series.toSpliced(118,1),181,168,'1h'),null)
   const months=Array.from({length:6},(_,i)=>[advance(start,'1M',i)])
   assert.deepEqual(endingWindow(months,5,6,'1M'),{start,end:months[5][0],length:6})
+})
+
+test('live candle shares the first future slot without entering the brush or historical projection',()=>{
+  const liveBar=Object.freeze([start+3*hour,100,112,98,105,27])
+  for(const mapping of ['ratio','percent','vol','raw']){
+    const state={...opts,liveBar}
+    const before=project(opts,mapping,true)
+    const tick=projectLive(state,mapping)
+    assert.equal(tick.time,before.next[0].time)
+    assert.equal(tick.offset,1)
+    assert.equal(tick.source,liveBar)
+    assert.equal(tick.candle[5],27)
+    if(mapping==='percent'){
+      for(const [i,v] of [0,12,-2,5].entries())assert.ok(Math.abs(tick.candle[i+1]-v)<1e-9)
+    }else assert.deepEqual(tick.candle,liveBar)
+    const after=project(state,mapping,true)
+    assert.deepEqual(after,before)
+    assert.equal(last(after.candles),last(query))
+    assert.equal(endingWindow(after.candles,after.candles.length,3,'1h'),null)
+  }
+})
+
+test('preview keeps the matched snapshot and uses its close as the percentage anchor across ticks',()=>{
+  const snapshot=structuredClone(query)
+  const baseline=project(opts,'percent',false)
+  for(const close of [103,97]){
+    const state={...opts,preview:true,liveBar:[last(query)[0],99,105,96,close,42]}
+    const tick=projectLive(state,'percent')
+    assert.equal(tick.time,baseline.end)
+    assert.equal(tick.offset,0)
+    assert.ok(Math.abs(tick.candle[4]-(close-100))<1e-9)
+    assert.equal(tick.candle[5],42)
+    assert.deepEqual(project(state,'percent',false),baseline)
+  }
+  assert.deepEqual(query,snapshot)
+  assert.equal(last(baseline.now).candle[4],0)
+  assert.equal(last(baseline.now).source[5],10)
+})
+
+test('hide live data in replay, on stale or invalid input, and during the interval handoff',()=>{
+  const time=start+3*hour
+  const liveBar=[time,100,105,98,102,0]
+  const get=overrides=>projectLive({...opts,liveBar,...overrides},'ratio')
+  assert.equal(get({}).candle[5],0)
+  for(const overrides of [
+    {replay:true},{actual:bars(time,[101])},{query:[]},{liveBar:undefined},{preview:true},
+    {preview:true,replay:true,liveBar:last(query)},{liveBar:last(query)},
+    {liveBar:[time+hour,...liveBar.slice(1)]},{liveBar:[time,100,105,98,102]},
+    {liveBar:[time,100,105,98,Infinity,12]},{liveBar:[time,100,105,98,102,-1]},
+    {liveBar:[time,100,99,98,102,42]},{liveBar:[time,100,105,101,102,42]},
+  ])assert.equal(get(overrides),undefined)
+})
+
+test('each live interval follows its exchange boundary across year end',()=>{
+  const year=Date.UTC(2025,0,1)
+  for(const [interval,anchor,end] of [
+    ['1M',Date.UTC(2024,11,1),year],['1w',Date.UTC(2024,11,30),Date.UTC(2025,0,6)],
+    ['1d',year-24*hour,year],['4h',year-4*hour,year],['1h',year-hour,year],['15m',year-hour/4,year],
+  ]){
+    const liveBar=[end,99,105,95,100,20]
+    const state={...opts,interval,query:bars(anchor,[99]),liveBar}
+    assert.equal(projectLive(state,'raw').time,end)
+    assert.equal(projectLive({...state,preview:true},'raw'),undefined)
+    assert.equal(projectLive({...state,preview:true,query:bars(end,[101])},'raw').time,end)
+  }
+})
+
+const samples=Array.from({length:10},(_,i)=>{
+  const t=start-(i+1)*30*hour,q=20+i*10
+  const history=bars(t,[q,q-2,q+4,q+1])
+  return {bars:history,future:bars(t+4*hour,[q-4,q,q+7,q+3])}
+})
+function showing(matches,i){
+  return {...opts,matches,history:matches[i].bars,future:matches[i].future}
+}
+
+test('ten ranked samples use one selected candle path and nine distinct close curves',()=>{
+  const ranks=samples.map((_,i)=>i+1)
+  assert.equal(new Set(ranks.map(sampleColor)).size,10)
+  const state=showing(samples,1)
+  const model=project({...state,history:structuredClone(state.history)},'ratio',false)
+  assert.deepEqual(model.samples.map(s=>s.rank),ranks)
+  assert.deepEqual(model.samples.filter(s=>s.selected).map(s=>s.rank),[2])
+  assert.equal(model.samples[1].closes.length,0)
+  assert.equal(last(model.match).source[4],last(samples[1].bars)[4])
+  assert.equal(model.samples.filter(s=>s.closes.length).length,9)
+  for(const s of model.samples.filter(s=>!s.selected)){
+    const row=samples[s.rank-1]
+    assert.equal(s.color,sampleColor(s.rank))
+    assert.equal(s.end,last(row.bars)[0])
+    assert.equal(s.closes.length,query.length+row.future.length)
+    assert.deepEqual(s.closes[query.length-1],{time:model.end,value:100})
+    assert.equal(last(s.closes).value,100*(last(row.future)[4]/last(row.bars)[4]))
+    assert.equal(last(s.closes).time,last(model.grid))
+  }
+})
+
+test('switching selected rank preserves mapped prices and the full elastic time axis',()=>{
+  const short={bars:bars(0,[42,48]),future:bars(2*hour,[47,54,52,50])}
+  const mixed=[samples[0],short,samples[2]]
+  for(const mode of ['ratio','percent','raw','vol']){
+    const first=project(showing(mixed,0),mode,true)
+    assert.equal(last(first.grid),last(query)[0]+6*hour)
+    assert.equal(last(first.next).time,last(query)[0]+3*hour)
+    for(const i of [1,2]){
+      const switched=project(showing(mixed,i),mode,true)
+      assert.deepEqual(switched.grid,first.grid)
+      assert.deepEqual(switched.now,first.now)
+      assert.equal(switched.samples[i].selected,true)
+      assert.deepEqual(first.samples[i].closes,[...switched.match,...switched.next].map(p=>({time:p.time,value:p.candle[4]})))
+      assert.deepEqual(switched.samples[0].closes,[...first.match,...first.next].map(p=>({time:p.time,value:p.candle[4]})))
+    }
+  }
+})
+
+test('partial rankings are not padded, replay and live ticks never affect other sample curves',()=>{
+  const input=showing(samples.slice(0,3),2)
+  const before=project(input,'vol',false)
+  assert.equal(before.samples.length,3)
+  assert.equal(project(opts,'ratio',false).samples.length,1)
+  assert.equal(project({...opts,history:[]},'ratio',false).samples.length,0)
+  assert.deepEqual(project({...input,actual:bars(start+3*hour,[500,300])},'vol',false).samples,before.samples)
+  assert.deepEqual(project({...input,liveBar:[start+3*hour,100,500,99,400,81]},'vol',false),before)
+  const many=[...samples,...samples]
+  assert.equal(project(showing(many,0),'ratio',false).samples.length,10)
 })

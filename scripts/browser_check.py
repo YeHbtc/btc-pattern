@@ -2,6 +2,7 @@
 globs, e.g. desktop:1M:price,mobile:15m:*. CHROME_PATH overrides the browser.
 Set BTC_POSTS_PER_MINUTE=0 only when the local fixture disables rate limiting.
 BTC_REGRESSION=1 runs the state, refresh and replay checks instead of the matrix.
+BTC_PREVIEW=1 checks a local fixture with a live SSE feed and complete minute bars.
 """
 from playwright.sync_api import sync_playwright, expect
 from datetime import datetime,timezone,timedelta
@@ -17,6 +18,72 @@ MODES={'price':'价格走势','candle':'蜡烛形态','volume':'量价关系','e
 BEIJING=timezone(timedelta(hours=8))
 def dt(t): return datetime.fromtimestamp(t/1000, tz=BEIJING).strftime('%Y-%m-%d %H:%M')
 def log(*args): print(*args,flush=True)
+
+def mode_button(p,mode):return p.locator(f'form [data-mode="{mode}"]')
+def period_button(p,iv):return p.locator(f'.hlevels [data-interval="{iv}"]')
+def filters(p):return p.get_by_role('button',name='筛选',exact=True)
+def select_mode(p,mode):
+    if mode=='vector' and not mode_button(p,mode).count():filters(p).click()
+    mode_button(p,mode).click()
+
+def check_home(p):
+    expect(p.locator('nav button')).to_have_text(['行情分析','历史验证','数据中心'])
+    expect(p.locator('.scan-progress')).to_contain_text('已完成 · 6',timeout=180000)
+    for selector in ('.hlevels','.consensus','.graph','.scanner','.matchtable','.mode-tabs','details.more'):
+        expect(p.locator(selector)).to_have_count(1)
+    expect(p.locator('.hlevels .celltitle b')).to_have_text(list(INTERVALS.values()))
+    expect(p.locator('.mode-tabs [data-mode]')).to_have_count(5)
+    expect(p.locator('.rankTabs,.scanrow,details.more[open],form [data-mode="vector"]')).to_have_count(0)
+    expect(p.locator('[data-view="closed"]')).to_have_attribute('aria-pressed','true')
+    expect(p.locator('.hlevels .focus b')).to_have_text('1H')
+    expect(p.locator('.graph h2')).to_contain_text('1H · 336 根')
+    expect(mode_button(p,'price')).to_have_attribute('aria-pressed','true')
+    expect(p.locator('form .primary')).to_be_enabled(timeout=120000)
+
+def check_consensus(p,board):
+    groups={}
+    by_interval={r['interval']:r for r in board}
+    for iv in INTERVALS:
+        r=by_interval[iv]
+        c=r.get('consensus')
+        if c and len(c['intervals'])>1:
+            groups.setdefault((c['start'],c['end']),c['intervals'])
+    overlaps=p.locator('.consensus .overlap')
+    expect(overlaps).to_have_count(len(groups))
+    for i,((a,b),ivs) in enumerate(groups.items()):
+        group=overlaps.nth(i)
+        expect(group).to_contain_text(dt(a)[:10]+' — '+dt(b)[:10])
+        expect(group.locator('button')).to_have_text([INTERVALS[iv] for iv in ivs])
+    if not groups:expect(p.locator('.consensus')).to_contain_text('暂无重合时段')
+    return groups
+
+def check_samples(p, result, selected=1):
+    size = len(result['matches'])
+    assert 1<=size<=10 and result['options']['count']==10
+    expect(p.locator('.pc-samples .pc-selected')).to_have_attribute('data-rank', str(selected))
+    curves = p.locator('.pc-samples .pc-curve')
+    expect(curves).to_have_count(size-1)
+    ranks = [int(item.get_attribute('data-rank')) for item in curves.all()]
+    assert sorted(ranks+[selected])==list(range(1,size+1))
+
+
+def match_result(p,action,iv,engine='price',preview=False,inspect=False):
+    with p.expect_response(lambda r:'/api/v2/matches' in r.url and r.status!=202,timeout=120000) as event:
+        action()
+    assert event.value.status==200,(iv,engine,event.value.status,event.value.text()[:400])
+    result=event.value.json()
+    assert result['options']['interval']==iv and result['engine']==engine
+    assert bool(result.get('preview'))==preview and bool(result['options'].get('preview'))==preview
+    assert len(result['query'])==LENGTHS[iv] and result['matches']
+    expect(p.locator('.graph h2 .label')).to_have_text(MODES[engine])
+    expect(p.locator('.graph .dates span').filter(has_text='查询').first).to_contain_text(dt(result['asof']))
+    if not inspect:
+        expect(p.locator('form .primary')).to_be_enabled(timeout=120000)
+        expect(p.locator('.matchtable .picked td').first).to_have_text('01')
+        expect(mode_button(p,engine)).to_have_attribute('aria-pressed','true')
+        check_samples(p,result)
+    expect(p.locator('.matchtable tbody tr')).to_have_count(len(result['matches']))
+    return result
 
 def run(b,size,cases,posts):
     mobile=size=='mobile'
@@ -70,6 +137,10 @@ def run(b,size,cases,posts):
         expect(p.locator('.hlevels .focus b')).to_have_text(label)
         expect(p.locator('.graph h2')).to_contain_text(f"{label} · {length} 根")
         expect(p.locator('.graph h2 .label')).to_have_text(MODES[mode])
+        expect(mode_button(p,mode)).to_have_attribute('aria-pressed','true')
+        expect(p.locator('.matchtable tbody tr')).to_have_count(len(result['matches']))
+        check_samples(p,result,index+1)
+        assert not result.get('preview') and not result['options'].get('preview')
         expect(p.locator('.pc-tools button[title*="历史蜡烛"]')).to_have_attribute('aria-pressed','true')
         expect(p.locator('.graph .dates span').filter(has_text='查询').first).to_contain_text(dt(a))
         expect(p.locator('.dates .amber')).to_contain_text('历史 #'+str(index+1))
@@ -121,23 +192,23 @@ def run(b,size,cases,posts):
     try:
         pace()
         p.goto(URL,wait_until='domcontentloaded')
-        expect(p.locator('.scanner .dividerTitle small')).to_contain_text('已完成 · 6',timeout=180000)
         start=wait_result(0)
+        check_home(p)
         board=boards[-1].json()['rows']
         assert len(board)==6 and {r['interval']:r['length'] for r in board}==LENGTHS
-        assert all(r['market']=='spot' for r in board)
+        assert all(r['market']=='spot' and 1<=r['count']<=10 for r in board)
+        check_consensus(p,board)
         assert start['options']['interval']=='1h' and len(start['query'])==336
-        assert p.locator('.hlevels .celltitle b').all_text_contents()==list(INTERVALS.values())
         snap('overview')
         assert p.evaluate('document.documentElement.scrollWidth')<=width+1
-        for i,itv in enumerate(INTERVALS):
+        for itv in INTERVALS:
             modes=[mode for mode in MODES if (itv,mode) in cases]
             if not modes:continue
             case=f'{size}:{itv}:price'
             pace()
             n=len(res)
-            p.locator('.hlevels button').nth(i).click()
-            expect(p.locator('form select').first).to_have_value('price')
+            period_button(p,itv).click()
+            expect(mode_button(p,'price')).to_have_attribute('aria-pressed','true')
             expect(p.locator('form .primary')).to_be_enabled(timeout=120000)
             result=start if itv=='1h' and len(res)==n else wait_result(n)
             rep=next(r for r in board if r['interval']==itv)
@@ -148,8 +219,7 @@ def run(b,size,cases,posts):
                 if mode!='price':
                     pace()
                     n=len(res)
-                    p.locator('form select').first.select_option(mode)
-                    p.locator('form .primary').click()
+                    select_mode(p,mode)
                     result=wait_result(n)
                 verify(result,itv,mode)
                 snap(f'{itv}-{mode}',graph=True)
@@ -158,7 +228,7 @@ def run(b,size,cases,posts):
                     verify(result,itv,mode,1)
                 log('CELL PASS',case)
         case=size+':coverage'
-        p.locator('nav button').nth(3).click()
+        p.locator('nav button').nth(2).click()
         expect(p.locator('main table tbody tr')).to_have_count(7)
         assert p.locator('main table tbody tr td:first-child').all_text_contents()==list(INTERVALS.values())+['1m 底库']
         snap('coverage')
@@ -194,7 +264,8 @@ def regression(b):
     staged=response.json()
     assert staged['asof']==row['last_time'] and len(staged['matches'])>1
     staged['options'].pop('end')
-    p.route('**/api/v2/data-status',lambda route:route.fulfill(json=status))
+    posts.clear()
+    p.route('**/api/v2/data-status',lambda route:route.fulfill(json={**status,'now':int(time.time()*1000)}))
     def stage(route):
         if row['last_time']<latest and route.request.post_data_json['interval']=='15m':
             route.fulfill(json=staged)
@@ -216,24 +287,12 @@ def regression(b):
         }
     }""")
     submit=p.locator('form .primary')
-    mode=p.locator('form select').first
-    count=p.locator('form .fields select').first
+    emphasis=p.locator('form .fields select').first
     start=p.locator('form input[type=date]').first
     candles=p.locator('.pc-tools button[title*="历史蜡烛"]')
     split=p.get_by_role('button',name='双图',exact=True)
     picked=p.locator('.matchtable .picked td').first
-    def switch(iv):p.locator('.hlevels button').nth(list(INTERVALS).index(iv)).click()
-    def match(action,iv,engine='price'):
-        with p.expect_response(lambda r:'/api/v2/matches' in r.url and r.status==200,timeout=120000) as event:
-            action()
-        result=event.value.json()
-        assert result['options']['interval']==iv and result['engine']==engine
-        assert len(result['query'])==LENGTHS[iv] and result['matches']
-        expect(p.locator('.graph h2 .label')).to_have_text(MODES[engine])
-        expect(p.locator('.graph .dates span').filter(has_text='查询').first).to_contain_text(dt(result['asof']))
-        expect(submit).to_be_enabled(timeout=120000)
-        expect(picked).to_have_text('01')
-        return result
+    def switch(iv):period_button(p,iv).click()
     def chart(overlay,dual):
         expect(candles).to_have_attribute('aria-pressed',str(overlay).lower())
         expect(split).to_have_attribute('aria-pressed',str(dual).lower())
@@ -248,20 +307,26 @@ def regression(b):
     try:
         p.goto(URL,wait_until='domcontentloaded')
         expect(p.locator('.graph .pc-line').first).to_be_visible(timeout=120000)
+        check_home(p)
+        assert len(posts)==1,'duplicate startup query'
         switch('1h')
-        expect(submit).to_be_enabled(timeout=120000)
-        mode.select_option('candle')
-        p.get_by_role('button',name='筛选',exact=True).click()
-        count.select_option('5');start.fill('2018-01-01')
-        saved=match(submit.click,'1h','candle')
+        filters(p).click()
+        emphasis.select_option('recent');start.fill('2018-01-01')
+        saved=match_result(p,lambda:select_mode(p,'candle'),'1h','candle')
+        assert len(posts)==2,'active tab or mode caused duplicate requests'
         assert posts[-1]['filters']['from']==int(datetime(2018,1,1,tzinfo=BEIJING).timestamp()*1000)
-        assert posts[-1]['count']==5 and 2<=len(saved['matches'])<=5
+        assert posts[-1]['count']==10 and posts[-1]['emphasis']=='recent' and 2<=len(saved['matches'])<=10
         second();chart(True,False)
+        check_samples(p,saved,2)
+        last=len(saved['matches'])
+        p.locator(f'.pc-samples .pc-curve[data-rank="{last}"]').click()
+        expect(picked).to_have_text(f"{last:02d}")
+        check_samples(p,saved,last)
+        second()
         candles.click();split.click();chart(False,True)
         for iv in INTERVALS:
             if iv=='1h':continue
-            match(lambda:switch(iv),iv)
-            expect(mode).to_have_value('price')
+            match_result(p,lambda:switch(iv),iv)
             expect(start).to_have_count(0)
             chart(True,False)
         phase='poll and paused candidate'
@@ -275,18 +340,19 @@ def regression(b):
         expect(submit).to_be_enabled()
         assert len(posts)==n,'poll replaced a paused candidate'
         p.locator('.matchtable tbody tr').first.click()
-        mode.select_option('volume')  # Leave this draft unsubmitted.
-        current=match(poll,'15m')
-        assert current['asof']==latest and len(posts)==n+1 and posts[-1]['mode']=='price'
-        expect(mode).to_have_value('volume')
+        filters(p).click();emphasis.select_option('recent')  # Leave this draft unsubmitted.
+        current=match_result(p,poll,'15m')
+        assert current['asof']==latest and len(posts)==n+1 and posts[-1]['mode']=='price' and posts[-1]['count']==10
+        assert posts[-1]['emphasis']=='uniform'
+        expect(emphasis).to_have_value('recent')
         log('POLL PASS (staged close)',dt(staged['asof']),'->',dt(latest),'paused #2 preserved')
         phase='restore interval'
         n=len(posts)
         switch('1h')
         expect(picked).to_have_text('02')
         expect(p.locator('.dates .amber')).to_contain_text(dt(saved['matches'][1]['end']))
-        expect(mode).to_have_value('candle')
-        expect(count).to_have_value('5');expect(start).to_have_value('2018-01-01')
+        expect(mode_button(p,'candle')).to_have_attribute('aria-pressed','true')
+        expect(emphasis).to_have_value('recent');expect(start).to_have_value('2018-01-01')
         chart(False,True)
         assert len(posts)==n,'cached workspace unexpectedly reloaded'
         split.click();candles.click();chart(True,False)
@@ -294,7 +360,7 @@ def regression(b):
         expect(p.locator('.quote')).to_contain_text('最新成交')
         log('WORKSPACE PASS six intervals, filters, #2, overlay and split')
         phase='replay'
-        replay=match(lambda:p.locator('nav button').nth(2).click(),'1h')
+        replay=match_result(p,lambda:p.locator('nav button').nth(1).click(),'1h')
         asof=replay['asof']
         assert replay['options']['end']==asof==saved['asof']-72*3600000
         assert all(m['future'][-1][0]<replay['query'][0][0] for m in replay['matches'])
@@ -308,6 +374,7 @@ def regression(b):
             p.evaluate('() => window.testTrade()')
             expect(p.locator('.quote')).to_contain_text('查询收盘')
             expect(p.locator('.quote strong')).to_have_text(f"{replay['query'][-1][4]:,.2f}")
+            expect(p.locator('.market-metrics,.countdown,.pc-live,.preview-toggle,.scan-progress,.consensus')).to_have_count(0)
         step=p.get_by_role('button',name='下一根',exact=True)
         revealed(0);step.click();revealed(1)
         p.get_by_role('button',name='收藏',exact=True).click()
@@ -325,6 +392,151 @@ def regression(b):
         raise
     finally:p.close()
 
+def preview_checks(b,mobile):
+    size='mobile' if mobile else 'desktop'
+    width=390 if mobile else 1500
+    p=b.new_page(viewport={'width':width,'height':844 if mobile else 1050},is_mobile=mobile,has_touch=mobile,
+                 locale='zh-CN',timezone_id='America/Los_Angeles')
+    p.set_default_timeout(20000)
+    errors=[];boards=[]
+    p.on('pageerror',lambda e:errors.append(str(e)))
+    def capture(r):
+        if '/api/v2/scanner' in r.url and r.status==200:boards.append(r)
+        if '/api/v2/' in r.url and r.status>=400:errors.append((r.status,r.url))
+    p.on('response',capture)
+    # Observe (without changing) the fixture's real EventSource messages.
+    p.add_init_script("""window.EventSource=class extends window.EventSource {
+      constructor(...args){
+        super(...args);
+        this.addEventListener('message',e=>{window.lastQuote=JSON.parse(e.data).quote})
+      }
+    }""")
+    live=p.locator('.pc-live')
+    brush=p.get_by_role('button',name='框选',exact=True)
+    closed=p.locator('[data-view="closed"]')
+    preview=p.locator('[data-view="preview"]')
+    def verify_tick(result):
+        iv=result['options']['interval']
+        expect(live).to_contain_text('形成中')
+        expect(p.locator('.quote')).to_contain_text('最新成交')
+        expect(p.locator('.market-metrics strong')).to_have_count(4)
+        expect(p.locator('.countdown')).to_contain_text(INTERVALS[iv]+' 收盘倒计时')
+        bar=p.wait_for_function("""iv=>{
+          const q=window.lastQuote,b=q?.bars?.[iv];
+          if(!b)return false;
+          const fmt=v=>v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+          const fields=[...document.querySelectorAll('.pc-live b')];
+          return fields.length===5 && fields.every((f,i)=>f.textContent===fmt(b[i+1])) &&
+                 document.querySelector('.quote strong')?.textContent===fmt(q.price) && b;
+        }""",arg=iv).json_value()
+        expect(live).to_contain_text(dt(bar[0])+' 北京时间')
+        assert (bar[0]==result['asof'] if result.get('preview') else bar[0]>result['asof'])
+        p.mouse.move(2,2)
+        expect(p.locator('.pc-readout')).to_contain_text(dt(result['asof'])+' 北京时间')
+        values=p.locator('.pc-readout b').all_text_contents()
+        assert len(values)==5 and all(abs(float(v.replace(',',''))-n)<.0051 for v,n in zip(values,result['query'][-1][1:]))
+        return bar
+    def verify_snapshot(r,base):
+        p.mouse.move(2,2)
+        info=r['preview']
+        assert info['cutoff']%60000==0 and info['cutoff']-r['asof']==info['minutes']*60000
+        assert 0<info['minutes']<info['total_minutes'] and not r['options'].get('end')
+        assert r['query'][:-1]==base['query'][1:] and r['asof']==r['query'][-1][0]
+        assert all(m['bars'][-1][0]==m['end']<m['future'][0][0]<=m['future'][-1][0]<r['query'][0][0] for m in r['matches'])
+        expect(preview).to_have_attribute('aria-pressed','true')
+        expect(p.locator('.preview-status')).to_contain_text('未收盘 · 仅供预览')
+        expect(p.locator('.preview-status')).to_contain_text('匹配截至 '+dt(info['cutoff'])+' 北京时间')
+        expect(p.locator('.pc-snapshot')).to_have_text('匹配快照')
+        expect(p.locator('.comparison > div')).to_have_count(2)
+        for i,item in enumerate((base,r)):
+            box=p.locator('.comparison > div').nth(i)
+            expect(box).to_contain_text('历史 '+dt(item['matches'][0]['end']))
+            expect(box).to_contain_text('查询开盘 '+dt(item['asof']))
+        expect(brush).to_be_disabled()
+        expect(p.locator('form input[type=datetime-local],.transport')).to_have_count(0)
+        expect(p.get_by_role('button',name='收藏',exact=True)).to_have_count(0)
+        verify_tick(r)
+    def check_zoom(base):
+        divider=p.locator('.pc-line:not(.event)')
+        old=divider.evaluate('e=>e.offsetLeft')
+        p.get_by_role('button',name='放大',exact=True).click()
+        p.wait_for_function("x=>Math.abs(document.querySelector('.pc-line:not(.event)')?.offsetLeft-x)>10",arg=old)
+        canvas=p.locator('.pc-host canvas:visible').first.element_handle()
+        x=divider.evaluate('e=>e.offsetLeft')
+        price=live.locator('b').nth(3).inner_text()
+        p.wait_for_function("v=>document.querySelectorAll('.pc-live b')[3]?.textContent!==v",arg=price)
+        verify_tick(base)
+        assert canvas.evaluate('c=>c.isConnected') and abs(divider.evaluate('e=>e.offsetLeft')-x)<=2,'tick reset chart or zoom'
+        p.get_by_role('button',name='还原视野',exact=True).click()
+    phase='home'
+    try:
+        first=match_result(p,lambda:p.goto(URL,wait_until='domcontentloaded'),'1h')
+        check_home(p)
+        board=boards[-1].json()['rows']
+        groups=check_consensus(p,board)
+        if groups:
+            iv=next(iter(groups.values()))[0]
+            best=next(r for r in board if r['interval']==iv)
+            inspect=match_result(p,p.locator('.consensus button').first.click,iv,inspect=True)
+            assert inspect['options']['end']==best['query_end']
+            expect(p.locator('.inspection')).to_contain_text(dt(best['end']))
+            expect(p.locator('.dates .amber')).to_contain_text(dt(best['end']))
+            expect(p.locator('form,.pc-live,.market-metrics,.countdown')).to_have_count(0)
+            expect(brush).to_be_disabled()
+            p.locator('.inspection button').click()
+            check_home(p)
+        log('HOME PASS',size,'unique overlaps',len(groups))
+        for iv in (['1h','15m'] if mobile else ['1h','15m','4h','1d','1w','1M']):
+            phase=iv+' closed'
+            base=first if iv=='1h' else match_result(p,period_button(p,iv).click,iv)
+            expect(closed).to_have_attribute('aria-pressed','true')
+            expect(brush).to_be_enabled()
+            expect(p.locator('.preview-info,.pc-snapshot')).to_have_count(0)
+            tick=verify_tick(base)
+            if iv=='1h':check_zoom(base)
+            phase=iv+' preview'
+            r=match_result(p,preview.click,iv,preview=True)
+            assert r['asof']==tick[0]
+            verify_snapshot(r,base)
+            assert p.evaluate('document.documentElement.scrollWidth')<=width+1
+            p.locator('.graph').screenshot(path=OUTPUT/f'preview-{size}-{iv}.png',animations='disabled')
+            if iv=='1h':
+                phase='preview mode and layers'
+                r=match_result(p,lambda:select_mode(p,'candle'),iv,'candle',preview=True)
+                verify_snapshot(r,base)
+                p.locator('.pc-tools select').select_option('percent')
+                p.get_by_role('button',name='双图',exact=True).click()
+                expect(p.locator('.pc.dual')).to_be_visible()
+                verify_tick(r)
+                expect(p.locator('.pc-readout')).to_contain_text('映射 0.00%')
+                closed.click()
+                expect(p.locator('.preview-info,.pc-snapshot,.pc.dual')).to_have_count(0)
+                expect(mode_button(p,'price')).to_have_attribute('aria-pressed','true')
+                expect(p.locator('.dates .amber')).to_contain_text(dt(base['matches'][0]['end']))
+                verify_tick(base)
+                preview.click()
+                expect(mode_button(p,'candle')).to_have_attribute('aria-pressed','true')
+                expect(p.locator('.pc.dual')).to_be_visible()
+                verify_snapshot(r,base)
+            log('PREVIEW PASS',size,iv,'snapshot',dt(r['preview']['cutoff']),'minutes',r['preview']['minutes'],'matches',len(r['matches']))
+        phase='replay isolation'
+        period_button(p,'1h').click()
+        expect(preview).to_have_attribute('aria-pressed','true')
+        expect(mode_button(p,'candle')).to_have_attribute('aria-pressed','true')
+        expect(p.locator('form .primary')).to_be_enabled(timeout=120000)
+        replay=match_result(p,p.locator('nav button').nth(1).click,'1h')
+        assert replay['asof']<first['asof']
+        expect(p.locator('.quote')).to_contain_text('查询收盘')
+        expect(p.locator('.pc-live,.preview-info,.preview-toggle,.market-metrics,.countdown,.pc-snapshot')).to_have_count(0)
+        expect(p.locator('.transport span')).to_have_text('0 / 72 根')
+        assert not errors,errors
+        log('PREVIEW ISOLATION PASS',size)
+    except:
+        log('PREVIEW FAIL',size,phase,errors,p.locator('[role=alert]').all_text_contents(),p.locator('.graph .dates').all_text_contents())
+        p.screenshot(path=OUTPUT/f'preview-{size}-failure.png',full_page=True)
+        raise
+    finally:p.close()
+
 def main():
     url=urlsplit(URL)
     if url.scheme not in ('http','https') or url.hostname not in ('localhost','127.0.0.1','::1'):
@@ -333,7 +545,9 @@ def main():
     cells=[(size,iv,mode) for size in ('desktop','mobile') for iv in INTERVALS for mode in MODES]
     chosen=[cell for cell in cells if any(fnmatchcase(':'.join(cell),s.strip()) for s in patterns)]
     checks=os.getenv('BTC_REGRESSION')=='1'
-    if not checks and not chosen:raise SystemExit('No cells match BTC_CASES')
+    preview=os.getenv('BTC_PREVIEW')=='1'
+    if checks and preview:raise SystemExit('Choose one of BTC_REGRESSION or BTC_PREVIEW')
+    if not checks and not preview and not chosen:raise SystemExit('No cells match BTC_CASES')
     OUTPUT.mkdir(parents=True,exist_ok=True)
     posts=[]
     with sync_playwright() as pw:
@@ -341,6 +555,9 @@ def main():
         browser=pw.chromium.launch(executable_path=path,headless=True)
         try:
             if checks:return regression(browser)
+            if preview:
+                for mobile in (False,True):preview_checks(browser,mobile)
+                return log('PREVIEW SUITE PASS')
             for size in ('desktop','mobile'):
                 cases={(iv,mode) for target,iv,mode in chosen if target==size}
                 if cases:run(browser,size,cases,posts)

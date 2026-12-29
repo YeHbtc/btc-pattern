@@ -21,6 +21,8 @@ ls -lh "$HOME/btc-pattern/btc.sqlite3"
 
 确认服务、备份空间和 V1 数据库位置后执行升级。若已取得本版独立分钟底库，可先执行 `export BTC_MINUTES="$HOME/BTCUSDT-spot-1m.npz"`。脚本会逐月校验导入，保留现有行情并跳过已导入的相同文件。没有该文件时按 DATA.md 分月回填，再启用每日补缺。在另一安装环境中如果从未运行 V1，省略 `V1_SOURCE` 即可。
 
+V2.2 与 V2.3 沿用现有服务、端口及数据目录。发布包须包含 `preview.py`，并同步更新采集器、API 和已构建的前端。升级已有分钟库时先查覆盖率和内部缺口，无需为启用预览重新全量导入。仅有六周期快照时，闭线匹配仍可核对，实时预览须另查分钟来源。
+
 ```bash
 V1_SOURCE="$HOME/btc-pattern/btc.sqlite3" bash scripts/deploy.sh
 cat "$HOME/btc-pattern-v2/current/REVISION"
@@ -44,6 +46,15 @@ journalctl --user -u btc-v2-backfill.service -n 40 --no-pager
 
 采集进程执行 `ingest.py daemon --market spot`，维护已收盘增量和断线补缺。V2.1 的补缺计时器在北京时间每日 10:40 执行 `ingest.py repair --market spot`，只向 REST 查询缺失时间桶，不重新导入归档。初次加载请单独按 [DATA.md](DATA.md) 初始化并分月回填。磁盘剩余小于 2 GiB 时暂停本次检查。历史接口限流或中断时保留缺口并检查日志。备份在北京时间 10:15 左右运行。
 
+实时验收需采集器持续运行，反代允许 SSE 长连接并及时转发事件。待六周期扫描完成后，在当前发布目录执行以下命令。默认检查回环地址，外部验收时把实际 HTTPS 地址作为位置参数传入。
+
+```bash
+cd ~/btc-pattern-v2/current
+.venv/bin/python scripts/verify.py --live
+```
+
+`--live` 在闭线与版本核验后检查两个不同时间戳的报价、24 小时字段、六根形成中的蜡烛，逐周期请求预览并核对窗口连续性和后续边界。若值班时遇到换分钟或闭线尚未同步，先查看脚本的重试原因。持续失败时核对 `btc-v2-collector.service` 日志、1m 历史覆盖和系统时钟。只有健康检查通过不能说明行情持续更新。
+
 手动重新检查完整历史可执行以下命令。
 
 ```bash
@@ -65,7 +76,7 @@ export BTC_DATA_DIR="$HOME/btc-pattern-v2/runtime"
 
 1. 确认 `/btc-v2/` 未占用。Nginx 在 HTTPS server 内合并 `deploy/stage.nginx.conf`，或对 Caddy 合并 `deploy/stage.caddy`。两者都剥离路径前缀。使用 Nginx 时执行 `sudo nginx -t && sudo systemctl reload nginx`，使用默认路径的 Caddy 时执行 `sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy`。
 2. 打开 https://example.org/btc-v2/ ，检查页面、静态资源、数据中心、匹配、回放和 SSE。运行 `bash scripts/deploy.sh verify https://example.org/btc-v2/`，校验线上 SHA 及各周期 K 线与匹配结果。核对最早现货数据、缺口、更新时间和各周期完整性，同时检查原根路径仍可用。
-3. 验收后仅替换应用原有根路由，参考 `deploy/root.nginx.conf` 或 `deploy/root.caddy`。避免重复的 location 或兜底 handler。重新验证、重载并运行 `bash scripts/deploy.sh verify https://example.org/`。等待至少一次收盘后自动刷新，对比两次 `/api/v2/data-status` 的 1m 末根开盘时间，并在下一个 15 分钟边界确认 15m 更新。旧版持续运行至少 7 天。
+3. 验收后仅替换应用原有根路由，参考 `deploy/root.nginx.conf` 或 `deploy/root.caddy`。避免重复的 location 或兜底 handler。重新验证、重载，在源码目录运行 `bash scripts/deploy.sh verify https://example.org/ --live`。在网页切换已收盘与实时预览，检查首名对比、匹配截止时刻和历史回放隐藏实时报价。等待至少一次收盘后自动刷新，对比两次 `/api/v2/data-status` 的 1m 末根开盘时间，并在下一个 15 分钟边界确认 15m 更新。旧版持续运行至少 7 天。
 4. 需要回到 V1 时，先检查旧站点回环地址仍正常，恢复备份的代理配置并验证、重载，再确认 HTTPS 根路径回到旧版。需要回到上一个 V2 版本时在源码目录执行 `bash scripts/deploy.sh rollback`，再运行 `bash scripts/deploy.sh verify` 和相应的 HTTPS 校验，确认 SHA 与旧版本一致。此命令保留现有新版行情，要求两个版本的数据格式兼容。手工停止新版可执行下面的命令，原有 V1 不受影响。
 
 ```bash
