@@ -23,8 +23,11 @@ from fastapi.responses import Response, StreamingResponse
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
+import numpy as np
+
 import data
 import engine
+import preview
 from scanner import Scanner, ROOT, WINDOWS, horizon as default_horizon, now_ms
 import validation
 
@@ -56,9 +59,10 @@ class Search(BaseModel):
     interval:str='1h'
     length:int=Field(WINDOWS['1h'][0],ge=6,le=1000)
     end:int|None=Field(None,ge=0,le=4102444800000)
-    count:int=Field(20,ge=1,le=30)
+    count:int=Field(engine.DEFAULT_COUNT,ge=1,le=30)
     horizon:int=Field(default_horizon(WINDOWS['1h'][0]),ge=1,le=500)
     mode:Mode='price'
+    preview:bool=False
     min_score:float=Field(0,ge=0,le=100)
     weights:dict[str,float]|None=None
     emphasis:Literal['uniform','recent','early','middle']|list[float]='uniform'
@@ -75,6 +79,8 @@ class Search(BaseModel):
             self.length=WINDOWS[self.interval][0]
         if 'horizon' not in self.model_fields_set:
             self.horizon=default_horizon(self.length)
+        if self.preview and (self.end is not None or self.length!=WINDOWS[self.interval][0]):
+            raise ValueError('盘中预览仅支持当前时点与本周期的固定根数')
         if self.length<12 and (self.interval,self.length) not in [('1M',6),('1w',8)]:
             raise ValueError('请至少选择 12 根')
         if self.weights is not None and (set(self.weights)!=set(('price','candle','volume','elastic','volatility','change'))
@@ -95,13 +101,29 @@ def encode(value):
 
 
 def compute(opts, is_validation):
+    opts=dict(opts)
+    cutoff=opts.pop('_cutoff',None)
+    live=opts.get('preview',False)
+    if live and is_validation:
+        raise ValueError('历史验证仅支持已收盘 K 线')
     end=opts.get('end')
     cap=MAX_HISTORY if is_validation else None
     history=query=data.load('spot',opts['interval'],end=end+1 if end is not None else None,limit=cap,auxiliary=False)
-    if len(query)<opts['length'] or not len(history):
+    if len(query)<opts['length']-int(live) or not len(history):
         raise ValueError('当前周期在所选时间之前的连续数据不足，请换用较短周期或等待回补。')
     saved = dict(opts)
-    if is_validation:
+    if live:
+        current=data.now()//data.MINUTE*data.MINUTE
+        if cutoff is not None and cutoff!=current:
+            raise ValueError('分钟已切换，请刷新预览')
+        bucket=int(data._bounds(np.array([current]),opts['interval'])[0][0])
+        if int(history[-1,9])+1!=bucket:
+            raise ValueError('上一根已收盘 K 线尚未同步，请稍后刷新预览')
+        bar,partial,info=preview.build(history,opts['interval'],current)
+        query=np.vstack((history[-(opts['length']-1):],bar))
+        payload=engine.match(query,history,opts,partial=partial)
+        payload['preview']=info
+    elif is_validation:
         payload=validation.validate(query,history,opts)
         payload['bar_limit']=cap
     else:
@@ -134,8 +156,16 @@ class Work:
 
     def enqueue(self, body, check):
         opts=body.model_dump(exclude_none=True,by_alias=True)
-        versions=[(r['market'],r['count'],r['last_time'],r['gaps'],r['updated_at']) for r in self.status()
-                  if r['interval']==body.interval]
+        watched={body.interval}
+        if body.preview:
+            if check:
+                raise HTTPException(422,'历史验证仅支持已收盘 K 线')
+            opts['_cutoff']=data.now()//data.MINUTE*data.MINUTE
+            watched.add('1m')
+        else:
+            opts.pop('preview')
+        versions=[(r['interval'],r['count'],r['last_time'],r['gaps'],r['updated_at']) for r in self.status()
+                  if r['interval'] in watched]
         key=hashlib.sha256(encode([check,opts,versions])).hexdigest()[:32]
         with self.lock:
             if key not in self.results:
@@ -302,16 +332,23 @@ def result(key:str):
     return app.state.jobs.result(key)
 
 
+def live_quote(market):
+    try:
+        quote=json.loads((ROOT/f'live-{market}.json').read_bytes())
+        if isinstance(quote,dict) and type(quote.get('time')) is int and -2000<=data.now()-quote['time']<15000:
+            return quote
+    except (OSError,ValueError):
+        pass
+    return None
+
+
 @app.get('/api/v2/events')
 async def events(request:Request,market:Market='spot'):
     async def stream():
         previous=b''
         count=0
         while not await request.is_disconnected():
-            try:
-                quote=json.loads((ROOT/f'live-{market}.json').read_bytes())
-            except (OSError,ValueError):
-                quote=None
+            quote=live_quote(market)
             payload=encode(dict(quote=quote,version=app.state.jobs.board.version))
             if payload!=previous or count%15==0:
                 yield b'data: '+payload+b'\n\n'

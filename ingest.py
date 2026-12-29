@@ -28,7 +28,11 @@ import data
 from data import MINUTE, HOUR, DAY
 
 BASE = {"spot": "https://api.binance.com/api/v3"}
-STREAM = {"spot": "wss://stream.binance.com:9443/ws/btcusdt@kline_1m"}
+TICKER = "btcusdt@ticker"
+KLINES = {f"btcusdt@kline_{iv}": iv for iv in data.INTERVALS}
+STREAM = {"spot": "wss://stream.binance.com:9443/stream?streams=" + "/".join((TICKER, *KLINES))}
+LIVE_TTL = 15_000
+CLOCK_SKEW = 2_000
 FIRST = data.LISTED
 ARCHIVE = "https://data.binance.vision/data"
 LOG = logging.getLogger("btc")
@@ -423,14 +427,25 @@ def report(market, channel, function, *args):
     return True
 
 
-def live(market, price, t):
-    if market not in data.MARKETS or not math.isfinite(price) or price <= 0 or t <= 0:
-        raise ValueError("行情价格或时间异常")
+def _publish(market, quote):
+    """Swap the complete ephemeral quote atomically. JSON null means disconnected."""
+    if market not in data.MARKETS:
+        raise ValueError("未知行情市场")
     target = data.root() / f"live-{market}.json"
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=data.root(),
-                                     delete=False) as file:
-        json.dump({"time": t, "price": price}, file)
-    os.replace(file.name, target)
+    payload = json.dumps(quote, allow_nan=False, separators=(",", ":"))
+    file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False)
+    try:
+        with file:
+            file.write(payload)
+        os.replace(file.name, target)
+    finally:
+        Path(file.name).unlink(missing_ok=True)
+
+
+def live(market, price, t):
+    if not math.isfinite(price) or price <= 0 or not math.isfinite(t) or t <= 0:
+        raise ValueError("行情价格或时间异常")
+    _publish(market, {"time": t, "price": price})
 
 
 def ws_row(message):
@@ -438,30 +453,122 @@ def ws_row(message):
     if k["s"] != "BTCUSDT" or k["i"] != "1m":
         raise ValueError("行情市场或周期异常")
     if k["x"] is True:
-        return data.validate([[k[key] for key in ("t","o","h","l","c","v","q","n","V","T")]], "1m")
+        return data.validate([_numbers(k, ("t","o","h","l","c","v","q","n","V","T"))], "1m")
     return None
+
+
+def _numbers(payload, keys):
+    values = []
+    for key in keys:
+        raw = payload[key]
+        if isinstance(raw, bool) or not math.isfinite(value := float(raw)):
+            raise ValueError("实时行情数值异常")
+        values.append(value)
+    return values
+
+
+def _fresh(event, now):
+    return type(event) is int and event > 0 and -CLOCK_SKEW <= now-event < LIVE_TTL
+
+
+class LiveQuote:
+    """One connection's ticker and provisional candles. Only a final 1m may leave as rows."""
+    def __init__(self):
+        self.seen = {}
+        self.price_time = 0
+        self.price = None
+        self.stats = {}
+        self.bars = {}
+
+    def update(self, packet, now):
+        stream, msg = packet["stream"], packet["data"]
+        event = msg["E"]
+        if (msg["s"] != "BTCUSDT" or not _fresh(event, now)
+                or event <= self.seen.get(stream, 0)):
+            return None
+        rows = None
+        price_time = event
+        if stream == TICKER:
+            if msg["e"] != "24hrTicker":
+                raise ValueError("实时行情类型异常")
+            price, high, low, volume, change = _numbers(msg, ("c","h","l","v","P"))
+            if not (0 < low <= price <= high and volume >= 0 and change >= -100):
+                raise ValueError("24 小时行情异常")
+            self.stats = dict(high24=high, low24=low, volume24=volume, change24=change)
+        else:
+            iv = KLINES[stream]
+            k = msg["k"]
+            if (msg["e"] != "kline" or k["s"] != "BTCUSDT" or k["i"] != iv
+                    or type(k["x"]) is not bool or type(k["t"]) is not int
+                    or type(k["T"]) is not int):
+                raise ValueError("实时 K 线类型异常")
+            start, end = k["t"], k["T"]
+            left, right = data._bounds(np.array([start]), iv)
+            if start <= 0 or start != left[0] or end+1 != right[0]:
+                raise ValueError("实时 K 线边界异常")
+            o, h, l, price, volume = _numbers(k, ("o","h","l","c","v"))
+            if not (0 < l <= min(o,price) <= max(o,price) <= h and volume >= 0):
+                raise ValueError("实时 K 线价格或成交量异常")
+            if k["x"]:
+                if not (end <= event and 0 < now-end <= LIVE_TTL):
+                    return None
+                if iv == "1m":
+                    rows = ws_row(msg)
+                    # A delayed close cannot replace a newer trade in the next minute.
+                    price_time = end
+                self.bars.pop(iv, None)
+            elif not (start <= now <= end and start <= event <= end):
+                return None
+            elif iv != "1m":
+                self.bars[iv] = (event, end, [start,o,h,l,price,volume])
+        self.seen[stream] = event
+        if stream in (TICKER, "btcusdt@kline_1m") and price_time >= self.price_time:
+            self.price_time, self.price = price_time, price
+        return rows
+
+    def snapshot(self, now):
+        if self.price is None or not _fresh(self.price_time, now):
+            return None
+        # A fresh price must not keep an expired ticker or a prior bucket alive.
+        stats = self.stats if _fresh(self.seen.get(TICKER), now) else {}
+        bars = {iv:bar for iv,(event,end,bar) in self.bars.items()
+                if bar[0] <= now <= end and _fresh(event, now)}
+        return dict(price=self.price, time=self.price_time, bars=bars, **stats)
 
 
 async def listen(market):
     from websockets.asyncio.client import connect
     delay = 2
+    _publish(market, None)
     while True:
         try:
             async with connect(STREAM[market], open_timeout=20, close_timeout=5,
                                ping_interval=30, max_queue=32) as client:
+                quote = LiveQuote()
+                connected = data.now()
                 last_write = 0
                 while True:
-                    message = json.loads(await asyncio.wait_for(client.recv(), timeout=45))
-                    rows = ws_row(message)
-                    t = int(message["E"])
-                    if rows is not None or t - last_write >= 1000:
-                        live(market, float(message["k"]["c"]), t)
-                        last_write = t
+                    raw = await asyncio.wait_for(client.recv(), timeout=LIVE_TTL/1000)
+                    now = data.now()
+                    if any(now-quote.seen.get(s,connected) > 3*LIVE_TTL for s in (TICKER,*KLINES)):
+                        raise TimeoutError("实时行情分流过期")
+                    try:
+                        rows = quote.update(json.loads(raw), now)
+                    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                        LOG.warning("%s 丢弃异常实时行情 %s", market, type(exc).__name__)
+                        continue
+                    if rows is not None or now-last_write >= 1000:
+                        _publish(market, quote.snapshot(now))
+                        last_write = now
                     if rows is not None:
                         await asyncio.to_thread(data.store, market, rows, fill_only=True)
                         data.event(market, "websocket")
-                    delay = 2
+                        delay = 2
+        except asyncio.CancelledError:
+            _publish(market, None)
+            raise
         except Exception as exc:
+            _publish(market, None)
             data.event(market, "websocket", repr(exc))
             LOG.warning("%s WebSocket %r", market, exc)
             await asyncio.sleep(delay)

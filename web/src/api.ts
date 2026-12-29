@@ -1,6 +1,14 @@
 export type Bar = number[]
 export type Market = 'spot'
 export type Dict = Record<string,any>
+export type Quote = {
+  time:number,price:number,high24?:number,low24?:number,volume24?:number,change24?:number,
+  bars?:Record<string,Bar>
+}
+export type Feed = {
+  quote:Readonly<{value:Quote|undefined}>,
+  clock:Readonly<{value:number}>
+}
 export const labels:Record<string,string> = {
   price:'价格走势',candle:'蜡烛形态',elastic:'时间弹性',volume:'量价关系',combined:'综合匹配',
   vector:'向量检索 · 实验',volatility:'波动率',change:'涨跌幅',spot:'现货',
@@ -19,6 +27,19 @@ export function dt(ms:number,long=true) {
   return Number.isFinite(date.getTime())?date.toISOString().slice(0,long?16:10).replace('T',' '):'—'
 }
 export const inputDate=(ms:number)=>Number.isFinite(ms)?dt(ms).replace(' ','T'):''
+export function openAt(time:number,it:string){
+  const d=new Date(time)
+  if(it==='1M')return Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1)
+  // Binance weeks start at 00:00 UTC on Mondays. Epoch day zero was a Thursday.
+  if(it==='1w')return Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate()-(d.getUTCDay()+6)%7)
+  const size=({ '1d':86400, '4h':14400, '1h':3600, '15m':900 } as Record<string,number>)[it]*1000
+  return Math.floor(time/size)*size
+}
+export function countdown(ms:number){
+  const s=Math.max(0,Math.ceil(ms/1000)),days=Math.floor(s/86400)
+  const parts=[Math.floor(s/3600)%24,Math.floor(s/60)%60,s%60]
+  return (days?days+'天 ':'')+parts.map(v=>String(v).padStart(2,'0')).join(':')
+}
 export function utc(s:string) {
   if(!s)return undefined
   const ms=Date.parse(s+'+08:00')

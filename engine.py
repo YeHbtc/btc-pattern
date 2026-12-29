@@ -23,6 +23,7 @@ except ImportError:  # Small offline installations can use the same recurrence i
 
 PATTERNS = ('双顶', '双底', '头肩顶', '头肩底', '三角收敛', '箱体震荡', '突破回踩',
             '假突破', '插针收复', '急跌', '上涨回调', '放量突破', '波动收缩')
+DEFAULT_COUNT = 10
 DEFAULT_WEIGHTS = dict(price=35, elastic=20, candle=15, volume=15, volatility=10, change=5)
 MODES = ('price', 'candle', 'volume', 'elastic', 'combined', 'vector')
 _EPS = 1e-12
@@ -74,7 +75,11 @@ def closed(series, opts):
     return series
 
 
-def _sum(a, n):
+# A live preview supplies one reconstructed terminal observation per window.
+# All prefix operations deliberately omit the original last observation.
+def _sum(a, n, last=None):
+    if last is not None:
+        return _sum(a[:-1], n-1) + last if n > 1 else last
     z = np.empty(len(a) + 1, dtype=np.float64)
     z[0] = 0
     np.cumsum(a, dtype=np.float64, out=z[1:])
@@ -135,55 +140,68 @@ def _emphasis(value, n):
     return w / w.sum()
 
 
-def _dot(x, kernel):
+def _dot(x, kernel, last=None):
+    if last is not None:
+        return _dot(x[:-1], kernel[:-1]) + last * kernel[-1]
     if len(kernel) <= 384 or len(x) < len(kernel) + 2048:
         return np.correlate(x, kernel, 'valid')
     return oaconvolve(x, kernel[::-1], mode='valid')
 
 
-def _mean(x, w):
-    return _sum(x, len(w)) / len(w) if w.min() == w.max() else _dot(x, w)
+def _mean(x, w, last=None):
+    return _sum(x, len(w), last) / len(w) if w.min() == w.max() else _dot(x, w, last)
 
 
-def _std(x, w):
-    return np.sqrt(np.maximum(_mean(x * x, w) - _mean(x, w)**2, 0))
+def _std(x, w, last=None):
+    square = None if last is None else last * last
+    return np.sqrt(np.maximum(_mean(x * x, w, square) - _mean(x, w, last)**2, 0))
 
 
-def _corr(x, q, w):
+def _corr(x, q, w, last=None):
     # The centered query kernel has zero sum. Shift the history to improve
     # precision when log-prices have a large common offset.
+    if last is not None:
+        last = last - x[0]
     x = x - x[0]
     v = q - (q * w).sum()
-    std = _std(x, w)
+    std = _std(x, w, last)
     ref = math.sqrt(float((v * v * w).sum()))
     if ref < 1e-10:
         return np.where(std < 1e-8, 1., 0.)
-    r = _dot(x, v * w) / np.maximum(std * ref, 1e-18)
+    r = _dot(x, v * w, last) / np.maximum(std * ref, 1e-18)
     return np.where(std < 1e-10, 0., np.clip(r, -1., 1.))
 
 
-def _extrema(x, n):
+def _extrema(x, n, last=None):
+    if last is not None:
+        if n == 1:
+            return last, last
+        lo, hi = _extrema(x[:-1], n-1)
+        return np.minimum(lo, last), np.maximum(hi, last)
     sl = slice(n // 2, n // 2 + len(x) - n + 1)
     return minimum_filter1d(x, n)[sl], maximum_filter1d(x, n)[sl]
 
 
-def _price(x, q, w):
+def _price(x, q, w, last=None):
     n = len(w)
     lw = w[1:] + w[:-1]
     lw /= lw.sum()
     log = np.log(x)
     ref = _interp(np.log(q), n)
-    r = _corr(log, ref, w)
-    dr = _corr(np.diff(log), np.diff(ref), lw)
-    low, high = _extrema(log, n)
+    tail = None if last is None else np.log(last)
+    delta = None if tail is None else tail - log[n-2:-1]
+    r = _corr(log, ref, w, tail)
+    dr = _corr(np.diff(log), np.diff(ref), lw, delta)
+    low, high = _extrema(log, n, tail)
+    end = log[n-1:] if tail is None else tail
     span = np.maximum(high - low, _EPS)
     span_q = max(np.ptp(ref), _EPS)
     # Shape, standardized Euclidean proximity, return correlation, and
     # endpoint offsets from extrema. sqrt(2-2r) is weighted z-score RMSE.
-    extremes = 1 - .5 * (np.abs((log[n - 1:] - low) / span - (ref[-1] - ref.min()) / span_q)
+    extremes = 1 - .5 * (np.abs((end - low) / span - (ref[-1] - ref.min()) / span_q)
                         + np.abs((log[:len(low)] - low) / span - (ref[0] - ref.min()) / span_q))
     # Similar paths with very different return scales are less alike in price mode.
-    v = _vol(x, n)
+    v = _vol(x, n, last)
     v_ref = np.std(np.diff(ref))
     volatility = np.minimum(v + _EPS, v_ref + _EPS) / np.maximum(v + _EPS, v_ref + _EPS)
     return (.42 * (.5 + .5 * r) + .2 * (1 - np.sqrt((1 - r) / 2))
@@ -197,29 +215,39 @@ def _candle_features(x):
     return tr, (c - o, h - np.maximum(o, c), np.minimum(o, c) - l, np.sign(c - o))
 
 
-def _candles(x, q, w):
+def _candles(x, q, w, last=None):
     tr, features = _candle_features(x)
     trq, query = _candle_features(q)
     n = len(w)
+    last_tr = None
+    if last is not None:
+        prev = x[n-2:-1, 4]
+        last_tr = np.maximum(last[:, 2], prev) - np.minimum(last[:, 3], prev)
+        _, final = _candle_features(last)
     # Do not import a gap from before the very first candidate candle.
-    atr = np.maximum((_sum(tr, n) - tr[:len(x)-n+1] + x[:len(x)-n+1, 2] -
+    atr = np.maximum((_sum(tr, n, last_tr) - tr[:len(x)-n+1] + x[:len(x)-n+1, 2] -
                       x[:len(x)-n+1, 3]) / n, _EPS)
     atrq = max(trq.mean(), _EPS)
     cost = 0.
     for j, (v, u) in enumerate(zip(features, query)):
         scale = atr if j != 3 else 2.
         ref = _interp(u / (atrq if j != 3 else 2.), n)
-        mse = _mean(v * v, w) / scale**2 + np.sum(w * ref**2) - 2 * _dot(v, w * ref) / scale
+        end = None if last is None else final[j]
+        square = None if end is None else end * end
+        mse = (_mean(v * v, w, square) / scale**2 + np.sum(w * ref**2)
+               - 2 * _dot(v, w * ref, end) / scale)
         cost += (1 if j == 0 else .5) * np.maximum(mse, 0)
     # Range overlap is a pair feature: the candle before this window never enters.
-    def overlap(a):
-        h, low = a[:, 2], a[:, 3]
-        shared = np.maximum(0., np.minimum(h[1:], h[:-1]) - np.maximum(low[1:], low[:-1]))
-        return shared / np.maximum(_EPS, np.maximum(h[1:], h[:-1]) - np.minimum(low[1:], low[:-1]))
+    def overlap(a, b):
+        ah, al, bh, bl = a[:, 2], a[:, 3], b[:, 2], b[:, 3]
+        shared = np.maximum(0., np.minimum(ah, bh) - np.maximum(al, bl))
+        return shared / np.maximum(_EPS, np.maximum(ah, bh) - np.minimum(al, bl))
     pair_w = w[:-1] + w[1:]
     pair_w /= pair_w.sum()
-    v, u = overlap(x), _interp(overlap(q), n-1)
-    mse = _mean(v*v, pair_w) + np.sum(pair_w * u*u) - 2*_dot(v, pair_w*u)
+    v, u = overlap(x[1:], x[:-1]), _interp(overlap(q[1:], q[:-1]), n-1)
+    end = None if last is None else overlap(last, x[n-2:-1])
+    square = None if end is None else end * end
+    mse = _mean(v*v, pair_w, square) + np.sum(pair_w * u*u) - 2*_dot(v, pair_w*u, end)
     return np.exp(-np.sqrt(cost + .5*np.maximum(0., mse)))
 
 
@@ -230,14 +258,15 @@ def _flow(x):
             np.clip(np.nan_to_num(taker, nan=.5), 0, 1))
 
 
-def _volume(x, q, w):
+def _volume(x, q, w, last=None):
     total = 0.
-    for v, u, weight in zip(_flow(x), _flow(q), (.55, .2, .25)):
-        total += weight * (.5 + .5 * _corr(v, _interp(u, len(w)), w))
+    ends = _flow(last) if last is not None else (None,)*3
+    for v, u, end, weight in zip(_flow(x), _flow(q), ends, (.55, .2, .25)):
+        total += weight * (.5 + .5 * _corr(v, _interp(u, len(w)), w, end))
     return total
 
 
-def _vector(x, q, w):
+def _vector(x, q, w, last=None):
     """Experimental exact cosine over a fixed handcrafted multiscale embedding."""
     n = len(w)
     ix = np.unique(np.rint(np.linspace(0, n - 1, min(n, 16))).astype(int))
@@ -245,15 +274,17 @@ def _vector(x, q, w):
     edges = np.r_[0, (ix[:-1] + ix[1:])//2 + 1]
     weights = np.add.reduceat(w, edges)
     dot = sq = sq_q = 0.
-    for j, (a, b) in enumerate(((np.log(x[:, 4]), np.log(q[:, 4])),
-                                (np.log1p(x[:, 5]), np.log1p(q[:, 5])),
-                                ((x[:, 4]-x[:, 1])/x[:, 1], (q[:, 4]-q[:, 1])/q[:, 1]))):
+    def features(bars):
+        return (np.log(bars[:, 4]), np.log1p(bars[:, 5]), (bars[:, 4]-bars[:, 1])/bars[:, 1])
+    ends = features(last) if last is not None else (None,)*3
+    for j, (a, b, end) in enumerate(zip(features(x), features(q), ends)):
         u = _interp(b, n)
-        norm = np.maximum(_std(a, np.full(n, 1 / n)), 1e-9)
-        mean = _sum(a, n) / n
+        norm = np.maximum(_std(a, np.full(n, 1 / n), end), 1e-9)
+        mean = _sum(a, n, end) / n
         y = (u - u.mean()) / max(u.std(), 1e-9)
         for k, weight in zip(ix, weights * (3 if j == 0 else 1)):
-            z = (a[k:k+len(mean)] - mean) / norm
+            sample = end if k == n-1 and end is not None else a[k:k+len(mean)]
+            z = (sample - mean) / norm
             dot += z * y[k] * weight
             sq += z * z * weight
             sq_q += y[k]**2 * weight
@@ -293,40 +324,51 @@ def _elastic(q, x, emphasis):
     return _dtw(a, b, _emphasis(emphasis, len(a)))
 
 
-def _vol(x, n):
-    r = np.diff(np.log(x))
-    return np.sqrt(np.maximum(_sum(r*r, n-1)/(n-1) - (_sum(r, n-1)/(n-1))**2, 0))
+def _vol(x, n, last=None):
+    log = np.log(x)
+    r = np.diff(log)
+    delta = None if last is None else np.log(last) - log[n-2:-1]
+    square = None if delta is None else delta*delta
+    return np.sqrt(np.maximum(_sum(r*r, n-1, square)/(n-1) - (_sum(r, n-1, delta)/(n-1))**2, 0))
 
 
-def _context(x, n):
+def _col(last, j):
+    return None if last is None else last[:, j]
+
+
+def _context(x, n, last=None):
     p, v = x[:, 4], x[:, 5]
-    r = np.log(p[n-1:] / p[:len(p)-n+1])
-    vol = _vol(p, n)
+    end = p[n-1:] if last is None else last[:, 4]
+    r = np.log(end / p[:len(p)-n+1])
+    vol = _vol(p, n, _col(last, 4))
     scale = np.maximum(vol * np.sqrt(n - 1), 1e-9)
     trend = np.where(r > .6 * scale, 1, np.where(r < -.6 * scale, -1, 0))
     half = n // 2
-    ratio = (_sum(v, half)[n-half:] + _EPS) / (_sum(v, n-half)[:-half] + _EPS) * (n-half)/half
+    ratio = (_sum(v[n-half:], half, _col(last, 5)) + _EPS) / (_sum(v, n-half)[:-half] + _EPS) * (n-half)/half
     return trend, vol, ratio
 
 
-def _pattern_mask(x, n):
+def _pattern_mask(x, n, last=None):
     """Causal rule-based tags from seven segments and the final breakout area."""
     close = x[:, 4]
     size = len(x) - n + 1
     ix = np.rint(np.linspace(0, n-1, 7)).astype(int)
     a, b, c, d, e, f, g = [close[i:i+size] for i in ix]
-    lo, hi = _extrema(close, n)
+    tail = x[n-1:] if last is None else last
+    g = tail[:, 4]
+    lo, hi = _extrema(close, n, _col(last, 4))
     span = np.maximum(hi - lo, _EPS)
     early = max(2, n // 3)
     low, high = _extrema(close, early)
-    shrink = (high[n-early:] - low[n-early:]) < .6 * (high[:size] - low[:size])
+    end_lo, end_hi = _extrema(close[n-early:], early, _col(last, 4))
+    shrink = (end_hi - end_lo) < .6 * (high[:size] - low[:size])
     base = max(3, int(.7 * n))
     floor, ceiling = _extrema(close, base)
     floor, ceiling = floor[:size], ceiling[:size]
-    recent_low, recent_high = _extrema(close[base:], n - base)
+    recent_low, recent_high = _extrema(close[base:], n - base, _col(last, 4))
     v = x[:, 5]
-    breakout = (g > ceiling + .05 * span) & (v[n-1:] > 1.5 * _sum(v, n-1)[:-1] / (n-1))
-    wick = np.minimum(x[n-1:, 1], g) - x[n-1:, 3]
+    breakout = (g > ceiling + .05 * span) & (tail[:, 5] > 1.5 * _sum(v, n-1)[:-1] / (n-1))
+    wick = np.minimum(tail[:, 1], g) - tail[:, 3]
     return (
         (np.abs(b-f) < .16*span) & (np.minimum(b, f) - np.maximum.reduce([a, d, g]) > .28*span),
         (np.abs(b-f) < .16*span) & (np.minimum.reduce([a, d, g]) - np.maximum(b, f) > .28*span),
@@ -334,12 +376,12 @@ def _pattern_mask(x, n):
         (np.minimum(b, f) > np.maximum.reduce([a, c, e, g]) + .13*span),
         (d < np.minimum(b, f) - .18*span) & (np.abs(b-f) < .22*span) &
         (np.maximum(b, f) < np.minimum.reduce([a, c, e, g]) - .13*span),
-        shrink & (high[n-early:] < high[:size]) & (low[n-early:] > low[:size]),
+        shrink & (end_hi < high[:size]) & (end_lo > low[:size]),
         (np.abs(g-a) < .22*span) & (np.abs(b-f) > .35*span),
         (recent_high > ceiling + .2*span) & (np.abs(g-ceiling) < .12*span),
         ((recent_high > ceiling + .14*span) & (g < ceiling - .12*span)) |
         ((recent_low < floor - .14*span) & (g > floor + .12*span)),
-        (wick > .6 * (x[n-1:, 2] - x[n-1:, 3])) & (wick > .2*span),
+        (wick > .6 * (tail[:, 2] - tail[:, 3])) & (wick > .2*span),
         (g < f - .45*span) & (g < a - .5*span),
         (hi-a > .7*span) & (g-a > .32*span) & (hi-g > .18*span),
         breakout, shrink,
@@ -351,31 +393,32 @@ def pattern(x):
     return dict(name=tags[0] if tags else '未分类', tags=tags, method='规则标签')
 
 
-def _filter(x, q, n, good, filters, interval):
+def _filter(x, q, n, good, filters, interval, last=None):
     if not filters:
         return
     idx = len(good)
+    tail = x[n-1:] if last is None else last
     if filters.get('from') is not None:
         good &= x[:idx, 0] >= filters['from']
     if filters.get('to') is not None:
         good &= x[n-1:, 0] <= filters['to']
     if filters.get('pattern') in PATTERNS:
-        good &= _pattern_mask(x, n)[PATTERNS.index(filters['pattern'])]
+        good &= _pattern_mask(x, n, last)[PATTERNS.index(filters['pattern'])]
     if filters.get('position'):
-        lo = _extrema(x[:, 3], n)[0]
-        hi = _extrema(x[:, 2], n)[1]
-        pos = (x[n-1:, 4] - lo) / np.maximum(hi - lo, _EPS)
+        lo = _extrema(x[:, 3], n, _col(last, 3))[0]
+        hi = _extrema(x[:, 2], n, _col(last, 2))[1]
+        pos = (tail[:, 4] - lo) / np.maximum(hi - lo, _EPS)
         zone = np.where(pos < 1/3, -1, np.where(pos > 2/3, 1, 0))
         good &= zone == {'low': -1, 'middle': 0, 'high': 1}[filters['position']]
     if filters.get('ma'):
         p = x[:, 4]
         fast, slow = min(5, n // 2), min(20, n)
-        f = _sum(p, fast)[n-fast:] / fast
-        s = _sum(p, slow)[n-slow:] / slow
-        bull, bear = (p[n-1:] > f) & (f > s), (p[n-1:] < f) & (f < s)
+        f = _sum(p[n-fast:], fast, _col(last, 4)) / fast
+        s = _sum(p[n-slow:], slow, _col(last, 4)) / slow
+        bull, bear = (tail[:, 4] > f) & (f > s), (tail[:, 4] < f) & (f < s)
         good &= {'bull': bull, 'bear': bear, 'mixed': ~(bull | bear)}[filters['ma']]
     if filters.get('trend') or filters.get('volume') or filters.get('volatility') or filters.get('regime'):
-        t, v, f = _context(x, n)
+        t, v, f = _context(x, n, last)
         qt, qv, qf = _context(q, len(q))
         if filters.get('trend') in ('up', 'down', 'flat'):
             good &= t == {'up':1, 'down':-1, 'flat':0}[filters['trend']]
@@ -398,7 +441,6 @@ def _filter(x, q, n, good, filters, interval):
         option = filters.get(key)
         if option not in (plus, minus):
             continue
-        tail = x[n-1:]
         if key == 'funding':
             value = tail[:, 10]
         elif key == 'basis':
@@ -430,25 +472,26 @@ def _peer_price(peer, times):
     return np.where((peer[ix, 0] == times) & (peer[ix, 4] > 0), peer[ix, 4], np.nan)
 
 
-def _parts(x, q, n, emphasis, keys, peer=None, peerq=None):
+def _parts(x, q, n, emphasis, keys, peer=None, peerq=None, last=None):
     w = _emphasis(emphasis, n)
     result = {}
     p, ref = x[:, 4], q[:, 4]
     if 'price' in keys:
-        result['price'] = _price(p, ref, w)
+        result['price'] = _price(p, ref, w, _col(last, 4))
         if peer is not None:
             result['price'] = .5 * (result['price'] + _price(peer, peerq, w))
     if 'candle' in keys:
-        result['candle'] = _candles(x, q, w)
+        result['candle'] = _candles(x, q, w, last)
     if 'volume' in keys:
-        path_score = result['price'] if 'price' in result and peer is None else _price(p, ref, w)
-        result['volume'] = .65 * _volume(x, q, w) + .35 * path_score
+        path_score = result['price'] if 'price' in result and peer is None else _price(p, ref, w, _col(last, 4))
+        result['volume'] = .65 * _volume(x, q, w, last) + .35 * path_score
     if 'vector' in keys:
-        result['vector'] = _vector(x, q, w)
+        result['vector'] = _vector(x, q, w, last)
     if 'volatility' in keys or 'change' in keys:
-        v, vq = _vol(p, n), np.std(np.diff(np.log(ref)))
+        v, vq = _vol(p, n, _col(last, 4)), np.std(np.diff(np.log(ref)))
         result['volatility'] = np.exp(-np.abs(np.log((v+_EPS)/(vq+_EPS))))
-        delta = np.log(p[n-1:] / p[:len(p)-n+1]) - math.log(ref[-1] / ref[0])
+        end = p[n-1:] if last is None else last[:, 4]
+        delta = np.log(end / p[:len(p)-n+1]) - math.log(ref[-1] / ref[0])
         result['change'] = np.exp(-np.abs(delta) / max(.0001, vq * np.sqrt(len(q))))
     return result
 
@@ -480,7 +523,7 @@ def _choice(scores):
     return best
 
 
-def _scored(history, q, n, h, opts, weights, peerq):
+def _scored(history, q, n, h, opts, weights, peerq, partial=None):
     """Rolling first pass in bounded chunks. Also used for exact non-DTW modes."""
     step = opts['interval']
     scores = np.full(max(0, len(history)-n-h+1), -1., dtype=np.float32)
@@ -488,8 +531,9 @@ def _scored(history, q, n, h, opts, weights, peerq):
     keys = set(weights)
     if elastic:
         keys.add('price')
-    for start in range(0, len(scores), _CHUNK):
-        seg = history[start:start + _CHUNK+n+h-1]
+    chunk = _CHUNK if partial is None else min(_CHUNK, 32768)
+    for start in range(0, len(scores), chunk):
+        seg = history[start:start + chunk+n+h-1]
         good = continuous(seg, n+h, step)
         if not good.any():
             continue
@@ -502,7 +546,15 @@ def _scored(history, q, n, h, opts, weights, peerq):
                 # values only in the shared convolution buffer to protect neighbors.
                 x = x.copy()
                 x[bad, 1:9] = q[0, 1:9]
-        _filter(x, q, n, good, opts.get('filters') or {}, step)
+        last = None
+        if partial is not None:
+            last = partial[start+n-1:start+n-1+len(good)]
+            missing = ~np.isfinite(last[:, 0])
+            if missing.any():
+                good &= ~missing
+                last = last.copy()
+                last[missing] = q[-1, :last.shape[1]]
+        _filter(x, q, n, good, opts.get('filters') or {}, step, last)
         peer = None
         if peerq is not None:
             peer = _peer_price(opts['peer'], x[:, 0])
@@ -513,8 +565,9 @@ def _scored(history, q, n, h, opts, weights, peerq):
         if not good.any():
             continue
         if keys & {'price', 'vector', 'volume'}:
-            good &= _sum(np.diff(x[:, 4]) != 0, n-1) > 0
-        parts = _parts(x, q, n, opts.get('emphasis'), keys, peer, peerq)
+            changed = None if last is None else last[:, 4] != x[n-2:-1, 4]
+            good &= _sum(np.diff(x[:, 4]) != 0, n-1, changed) > 0
+        parts = _parts(x, q, n, opts.get('emphasis'), keys, peer, peerq, last)
         # In the screen, price similarity is a conservative computational proxy
         # for elastic alignment. Only survivors incur dynamic programming.
         score = sum(w * parts['price' if k == 'elastic' else k] for k, w in weights.items())
@@ -525,16 +578,19 @@ def _scored(history, q, n, h, opts, weights, peerq):
 
 class Search:
     """An as-of search. Picks are (score, start index, historical length)."""
-    def __init__(self, query_series, history_series, opts):
+    def __init__(self, query_series, history_series, opts, partial=None):
         self.opts = opts
         n = self.n = int(opts['length'])
         h = self.h = int(opts['horizon'])
-        count = int(opts.get('count', 20))
+        count = int(opts.get('count', DEFAULT_COUNT))
         threshold = float(opts.get('min_score', 0)) / 100
         if n < 6 or h < 1 or count < 1 or not 0 <= threshold <= 1:
             raise ValueError('窗口至少 6 根，观察期和样本数须为正，相似度范围为 0 到 100')
         weights = self.weights = _weights(opts)
-        q = self.q = closed(query_series, opts)[-n:]
+        self.partial = partial
+        if partial is not None and (opts.get('end') is not None or opts.get('peer') is not None):
+            raise ValueError('盘中预览仅支持当前现货窗口')
+        q = self.q = (closed(query_series, opts) if partial is None else query_series)[-n:]
         if len(q) != n:
             raise ValueError('所选日期前没有足够的已收盘 K 线')
         if not continuous(q, n, opts['interval'])[0]:
@@ -553,7 +609,7 @@ class Search:
         self.a = history_series[:np.searchsorted(history_series[:, 0], q[0, 0])]
         elastic = weights.get('elastic', 0)
         sizes = [n] if not elastic else sorted({max(4, round(n*k)) for k in (.75, 1., 1.25)})
-        scores = {m: _scored(self.a, q, m, h, opts, weights, self.peerq) for m in sizes}
+        scores = {m: _scored(self.a, q, m, h, opts, weights, self.peerq, partial) for m in sizes}
         self.candidates = sum(int(np.count_nonzero(x >= 0)) for x in scores.values())
         self.excluded = sum(len(x) for x in scores.values()) - self.candidates
         self.picks = []
@@ -582,7 +638,7 @@ class Search:
         while trial:
             for score, i, m in trial:
                 scores[m][i] = -1.
-                x = self.a[i:i+m, 4]
+                x = self.window(i, m)[:, 4]
                 ref = _price(x, q[:, 4], _emphasis(opts.get('emphasis'), m))[0]
                 if self.peerq is not None:
                     other = _peer_price(opts['peer'], self.a[i:i+m, 0])
@@ -611,9 +667,17 @@ class Search:
                 trial.append(candidate)
                 _suppress(scores, i, m, h)
 
+    def window(self, i, m):
+        x = self.a[i:i+m]
+        if self.partial is not None:
+            x = x.copy()
+            x[-1, :self.partial.shape[1]] = self.partial[i+m-1]
+        return x
+
     def paths(self):
-        """Close-to-close returns for all outcomes, in percentage points."""
-        return np.asarray([100 * (self.a[i+m:i+m+self.h, 4] / self.a[i+m-1, 4] - 1)
+        """Subsequent closed bars relative to the observed endpoint, in percent."""
+        end = self.a if self.partial is None else self.partial
+        return np.asarray([100 * (self.a[i+m:i+m+self.h, 4] / end[i+m-1, 4] - 1)
                            for _, i, m in self.picks]).reshape(len(self.picks), self.h)
 
 
@@ -673,7 +737,7 @@ def _explain(x, q, parts, regime, active):
 
 def _detail(s, row):
     score, i, n = row
-    x, q = s.a[i:i+n], s.q
+    x, q = s.window(i, n), s.q
     f = s.a[i+n:i+n+s.h]
     keys = set(DEFAULT_WEIGHTS) | set(s.weights)
     peer = _peer_price(s.opts['peer'], x[:, 0]) if s.peerq is not None else None
@@ -708,8 +772,8 @@ def _heatmap(matches):
     return rows
 
 
-def match(query_series, history_series, opts):
-    s = Search(query_series, history_series, opts)
+def match(query_series, history_series, opts, *, partial=None):
+    s = Search(query_series, history_series, opts, partial)
     matches = [_detail(s, pick) for pick in s.picks]
     paths = s.paths()
     hs = horizons(opts['interval'], s.h)
@@ -732,7 +796,7 @@ def match(query_series, history_series, opts):
         warnings.append('缺失合约辅助数据的窗口不参与相应筛选')
     quality = dict(label=('无可用样本' if not matches else '样本较少' if len(matches) < 10 else '可供对照'),
                    score=s.candidate_percentile, warnings=warnings,
-                   coverage=_pct(len(matches) / int(opts.get('count', 20))))
+                   coverage=_pct(len(matches) / int(opts.get('count', DEFAULT_COUNT))))
     return dict(query=_bars(s.q), query_end=int(s.q[-1, 0]), matches=matches,
                 stats=stats, heatmap=_heatmap(matches), candidates=s.candidates, excluded=s.excluded,
                 pattern=pattern(s.q), regime=_regime(s.q, s.q), effective_count=len(matches),
