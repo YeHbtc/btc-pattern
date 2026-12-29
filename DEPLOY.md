@@ -19,7 +19,7 @@ ls -lh "$HOME/btc-pattern/btc.sqlite3"
 
 公开代码不包含 V2 行情文件。首次从 Git 安装时，先按 [DATA.md](DATA.md) 在独立目录生成快照，或使用另行取得的快照，在执行部署前设置 `export BTC_SNAPSHOT="$HOME/spot-six.npz"`。预编译发布包内已有 snapshot.npz，直接执行即可。升级时如未指定文件且源码目录没有快照，自动复用上一版的快照。
 
-确认服务、备份空间和 V1 数据库位置后执行升级。若已取得本版独立分钟底库，可先执行 `export BTC_MINUTES="$HOME/BTCUSDT-spot-1m.npz"`。脚本会逐月校验导入，保留现有行情并跳过已导入的相同文件。没有该文件时可通过定时回填获取分钟数据。在另一安装环境中如果从未运行 V1，省略 `V1_SOURCE` 即可。
+确认服务、备份空间和 V1 数据库位置后执行升级。若已取得本版独立分钟底库，可先执行 `export BTC_MINUTES="$HOME/BTCUSDT-spot-1m.npz"`。脚本会逐月校验导入，保留现有行情并跳过已导入的相同文件。没有该文件时按 DATA.md 分月回填，再启用每日补缺。在另一安装环境中如果从未运行 V1，省略 `V1_SOURCE` 即可。
 
 ```bash
 V1_SOURCE="$HOME/btc-pattern/btc.sqlite3" bash scripts/deploy.sh
@@ -42,7 +42,7 @@ systemctl --user list-timers 'btc-v2-*' --all
 journalctl --user -u btc-v2-backfill.service -n 40 --no-pager
 ```
 
-采集进程执行 `ingest.py daemon --market spot`，维护已收盘增量和断线补缺。回填计时器启用约 10 秒后执行 `ingest.py backfill --market spot`，从最早可取的历史开始。运行结束约 6 小时后再次检查，复用已完成的检查点并重试缺口。启动回填时若磁盘剩余小于 2 GiB，将暂停本次回填。建议监控实际磁盘空间，历史接口限流或中断时保留缺口并检查日志。首次加载期间数据不完整，页面正常并不代表所有周期已补齐。
+采集进程执行 `ingest.py daemon --market spot`，维护已收盘增量和断线补缺。V2.1 的补缺计时器在北京时间每日 10:40 执行 `ingest.py repair --market spot`，只向 REST 查询缺失时间桶，不重新导入归档。初次加载请单独按 [DATA.md](DATA.md) 初始化并分月回填。磁盘剩余小于 2 GiB 时暂停本次检查。历史接口限流或中断时保留缺口并检查日志。备份在北京时间 10:15 左右运行。
 
 手动重新检查完整历史可执行以下命令。
 
@@ -75,4 +75,4 @@ systemctl --user stop btc-v2-backfill.service btc-v2-backup.service
 
 ## 4. 备份
 
-每天 UTC 02:15 附近，在 `~/btc-pattern-v2/runtime/backups/` 生成行情目录快照，保留最近七个成功备份日。SQLite 使用在线备份，Parquet 使用不可变文件硬链接。它们用于恢复误操作，不防磁盘损坏。可定期另存整份日期目录到独立存储。恢复时先停新版全部服务并保留故障现场，再把目标日期的 `catalog.sqlite3` 和 `bars/` 复制到空的新 runtime 目录，旧库的 WAL、临时文件和扫描缓存不要混入。重新启用服务并检查数据中心后再恢复外部访问。
+每天 UTC 02:15 附近，在 `~/btc-pattern-v2/runtime/backups/` 生成行情目录快照，保留最近七个成功备份日。SQLite 使用在线备份，Parquet 使用不可变文件硬链接。它们用于恢复误操作，不防磁盘损坏。可定期另存整份日期目录到独立存储。恢复时先停新版全部服务并保留故障现场，再把目标日期的 `catalog.sqlite3` 、`bars/` 和备份中的 `quarantine/` 复制到空的新 runtime 目录，旧库的 WAL、临时文件和扫描缓存不要混入。重新启用服务并检查数据中心后再恢复外部访问。

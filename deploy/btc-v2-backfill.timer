@@ -1,10 +1,10 @@
 # Managed by btc-pattern-v2/scripts/deploy.sh
 [Unit]
-Description=Resume incomplete BTCUSDT spot history and check for gaps
+Description=Daily BTCUSDT gap check at 10:40 Beijing time
 
 [Timer]
-OnActiveSec=10s
-OnUnitInactiveSec=6h
+OnCalendar=*-*-* 02:40:00 UTC
+Persistent=yes
 AccuracySec=5s
 
 [Install]

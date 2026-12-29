@@ -12,13 +12,13 @@ import numpy as np
 import data
 import engine
 
+# Keep the array shape for existing clients, with one scan per interval.
 WINDOWS = {
-    '1M': (6,12,24), '1w': (8,12,24,52), '1d': (15,30,60,90,180),
-    '4h': (24,48,72,120,168), '1h': (24,48,72,120,168,336),
-    '15m': (48,96,192,288)
+    '1M': (12,), '1w': (24,), '1d': (90,),
+    '4h': (180,), '1h': (336,), '15m': (288,)
 }
 # This version is part of the cache key. Bump for algorithm changes.
-VERSION = 'price-1'
+VERSION = 'price-2'
 ROOT = data.root()
 LOG = logging.getLogger('scanner')
 
@@ -29,6 +29,10 @@ def now_ms():
 
 def horizon(n: int) -> int:
     return max(3, min(72, round(n*3/7)))
+
+
+def scan_key(market, interval, length):
+    return f'{VERSION}:{market}:{interval}:{length}'
 
 
 def ranked(rows):
@@ -79,26 +83,35 @@ class Scanner:
         self.current = None
         self.last_error = None
         self.failures = {}
+        self.expected = None
 
     def db(self):
         return sqlite3.connect(self.dbfile,timeout=8)
 
     def results(self, market):
+        keys = [scan_key(market, iv, n) for iv, (n,) in WINDOWS.items()]
+        expected = self.expected
         with self.db() as conn:
-            entries = conn.execute("SELECT payload,saved FROM board WHERE key LIKE ?",
-                           (f'{VERSION}:{market}:%',)).fetchall()
+            entries = conn.execute(
+                "SELECT key,stamp,payload,saved FROM board WHERE key IN ("
+                + ",".join("?" for _ in keys) + ")", keys).fetchall()
         rows = []
-        for payload,saved in entries:
+        updated = None
+        for key,stamp,payload,saved in entries:
+            if expected is not None and expected.get(key) != stamp:
+                continue
+            updated = max(updated or 0, saved)
             row = json.loads(payload)
             if row:
                 rows.append(dict(row,saved=saved))
         return dict(rows=annotate(ranked(rows)), pending=len(self.todo), error=self.last_error,
-                    updated=max((s for _,s in entries),default=None), version=self.version)
+                    updated=updated, version=self.version)
 
     def schedule(self, status):
         with self.db() as conn:
             have = dict(conn.execute('SELECT key,stamp FROM board'))
         jobs=[]
+        expected={}
         for entry in status:
             itv = entry['interval']
             m = entry['market']
@@ -107,19 +120,22 @@ class Scanner:
             if not entry['count'] or itv not in WINDOWS:
                 continue
             stamp = ':'.join(str(entry.get(k)) for k in ('last_time','count','gaps','updated_at'))
-            for n in WINDOWS[itv]:
-                if entry['count'] < 2*n+horizon(n):
-                    continue
-                key = f'{VERSION}:{m}:{itv}:{n}'
-                if have.get(key)!=stamp and self.failures.get(key,0)<time():
-                    jobs.append((key,stamp,m,itv,n))
+            n = WINDOWS[itv][0]
+            if entry['count'] < 2*n+horizon(n):
+                continue
+            key = scan_key(m,itv,n)
+            expected[key] = stamp
+            if have.get(key)!=stamp and self.failures.get(key,0)<time():
+                jobs.append((key,stamp,m,itv,n))
         priority = list(WINDOWS)
-        jobs.sort(key=lambda j: (priority.index(j[3]) if j[3] in priority else 20,j[2],j[3],j[4]!=168))
+        jobs.sort(key=lambda j: priority.index(j[3]))
+        self.expected = expected
         self.todo = jobs
         self.next_poll = time()+10
 
     def step(self):
-        key,stamp,m,itv,n = self.todo.pop(0)
+        # Keep the running interval pending until its board row is committed.
+        key,stamp,m,itv,n = self.todo[0]
         try:
             if self.current is None or self.current[0] != (m,itv,stamp):
                 self.current = None
@@ -166,5 +182,6 @@ class Scanner:
             self.failures[key]=time()+300
             self.last_error=f'{m} · {itv} · {n} 根扫描失败，5 分钟后重试'
         finally:
+            self.todo.pop(0)
             if not self.todo:
                 self.current=None

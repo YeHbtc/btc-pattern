@@ -10,9 +10,38 @@ export const modes=['price','candle','volume','elastic','combined','vector']
 export const defaults = {price:35,elastic:20,candle:15,volume:15,volatility:10,change:5}
 export const fmt=(n:number,d=2)=>Number.isFinite(n)?n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}):'—'
 export const pct=(n:number)=>Number.isFinite(n)?(n>0?'+':'')+fmt(n)+'%':'—'
-export const dt=(n:number,long=true)=>n?new Date(n).toISOString().slice(0,long?16:10).replace('T',' '):'—'
-export const inputDate=(n:number)=>n?dt(n).replace(' ','T'):''
-export const utc=(s:string)=>s?Date.parse(s+'Z'):undefined
+// Price bars and API boundaries always use exchange epoch milliseconds. Only
+// format and parse wall-clock values here, independent of the browser's zone.
+const beijingOffset = 8 * 60 * 60 * 1000
+export function dt(ms:number,long=true) {
+  if(!Number.isFinite(ms))return '—'
+  const date=new Date(ms+beijingOffset)
+  return Number.isFinite(date.getTime())?date.toISOString().slice(0,long?16:10).replace('T',' '):'—'
+}
+export const inputDate=(ms:number)=>Number.isFinite(ms)?dt(ms).replace(' ','T'):''
+export function utc(s:string) {
+  if(!s)return undefined
+  const ms=Date.parse(s+'+08:00')
+  if(!Number.isFinite(ms))throw Error('请输入有效的北京时间')
+  return ms
+}
+export function bjtDay(s:string,end:boolean):number {
+  return utc(s+(end?'T23:59:59.999':'T00:00:00'))!
+}
+
+// Bookmarks created before the time-zone change have UTC month buckets.
+// Rebuild their chart from the saved, ranked matches without mutating them.
+export function bjtHeatmap(matches:Dict[]):Dict[] {
+  const months=new Map<number,Dict>()
+  for(const row of matches){
+    const date=new Date(row.end+beijingOffset)
+    const year=date.getUTCFullYear(),month=date.getUTCMonth()+1,key=year*100+month
+    const current=months.get(key)
+    if(current)current.count++
+    else months.set(key,{year,month,count:1,best_start:row.start,best_end:row.end,score:row.score})
+  }
+  return [...months.values()].sort((a,b)=>a.year-b.year||a.month-b.month)
+}
 export const side=(x:number)=>x>0?'pos':x<0?'neg':''
 export const url=(path:string)=>new URL('api/v2/'+path,document.baseURI).href
 export const queryString=(params:Dict)=>new URLSearchParams(Object.entries(params).filter(([,v])=>v!==undefined).map(([k,v])=>[k,String(v)])).toString()

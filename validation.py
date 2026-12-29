@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
 
 import numpy as np
 
-from engine import Search, _context, _pct, _rounded, closed, continuous, horizons
+from engine import Search, _context, _pct, _rounded, beijing_time, closed, continuous, horizons
 
 
 def _bootstrap(difference, block):
@@ -147,7 +146,7 @@ def validate(query_series, history_series, opts):
                     bucket = next(pair for pair in groups_by_score if score < pair[1] or pair[1] == 100)
                     groups_by_score[bucket].append(obs)
                 if k == 0 and obs['horizon'] == h:
-                    year = datetime.fromtimestamp(asof/1000, tz=timezone.utc).year
+                    year = beijing_time(asof).year
                     years.setdefault(year, []).append(obs)
                     points.append(dict(time=asof, actual=_rounded(obs['actual']),
                                        predicted=_rounded(obs['predicted']), up_rate=_pct(obs['up_rate']),

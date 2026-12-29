@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, ConfigDict, model_validator
 
 import data
 import engine
-from scanner import Scanner, ROOT, WINDOWS, now_ms
+from scanner import Scanner, ROOT, WINDOWS, horizon as default_horizon, now_ms
 import validation
 
 BASE = Path(__file__).resolve().parent
@@ -54,10 +54,10 @@ class Search(BaseModel):
     model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
     market:Market='spot'
     interval:str='1h'
-    length:int=Field(168,ge=6,le=1000)
+    length:int=Field(WINDOWS['1h'][0],ge=6,le=1000)
     end:int|None=Field(None,ge=0,le=4102444800000)
     count:int=Field(20,ge=1,le=30)
-    horizon:int=Field(72,ge=1,le=500)
+    horizon:int=Field(default_horizon(WINDOWS['1h'][0]),ge=1,le=500)
     mode:Mode='price'
     min_score:float=Field(0,ge=0,le=100)
     weights:dict[str,float]|None=None
@@ -69,6 +69,12 @@ class Search(BaseModel):
     def valid(self):
         if self.interval not in WINDOWS:
             raise ValueError('未知 K 线周期')
+        # Resolve omitted values after validation so explicit custom lengths,
+        # including legacy monthly/weekly searches, keep working.
+        if 'length' not in self.model_fields_set:
+            self.length=WINDOWS[self.interval][0]
+        if 'horizon' not in self.model_fields_set:
+            self.horizon=default_horizon(self.length)
         if self.length<12 and (self.interval,self.length) not in [('1M',6),('1w',8)]:
             raise ValueError('请至少选择 12 根')
         if self.weights is not None and (set(self.weights)!=set(('price','candle','volume','elastic','volatility','change'))
@@ -79,7 +85,7 @@ class Search(BaseModel):
             raise ValueError('局部权重无效')
         if self.filters.pattern and self.filters.pattern not in engine.PATTERNS:
             raise ValueError('未知形态')
-        if self.filters.since and self.filters.to and self.filters.since>self.filters.to:
+        if self.filters.since is not None and self.filters.to is not None and self.filters.since>self.filters.to:
             raise ValueError('筛选日期范围错误')
         return self
 
@@ -226,7 +232,7 @@ async def guard(request:Request,call_next):
 
 @app.get('/api/v2/data-status')
 def status():
-    return dict(rows=app.state.jobs.status(), patterns=list(engine.PATTERNS),
+    return dict(rows=app.state.jobs.status(), health=data.health(), patterns=list(engine.PATTERNS),
                 windows=WINDOWS,now=now_ms(),revision=REVISION,symbol="BTCUSDT")
 
 
@@ -279,11 +285,16 @@ def validate(body:Search):
 
 
 @app.get('/api/v2/validation')
-def default_validation(market:Market='spot', interval:str='1h',length:int=Query(168,ge=12,le=1000),
-                       horizon:int=Query(72,ge=1,le=500),mode:Mode='price'):
+def default_validation(market:Market='spot', interval:str='1h',length:int|None=Query(None,ge=6,le=1000),
+                       horizon:int|None=Query(None,ge=1,le=500),mode:Mode='price'):
     if interval not in WINDOWS:
         raise HTTPException(422,'未知周期')
-    return validate(Search(market=market,interval=interval,length=length,horizon=horizon,mode=mode))
+    options = {k:v for k,v in (('length', length), ('horizon', horizon)) if v is not None}
+    try:
+        body = Search(market=market,interval=interval,mode=mode,**options)
+    except ValueError as exc:
+        raise HTTPException(422,'该周期不支持所选匹配长度') from exc
+    return validate(body)
 
 
 @app.get('/api/v2/matches/{key}')

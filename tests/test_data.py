@@ -46,6 +46,41 @@ class DataTests(unittest.TestCase):
         data.bootstrap()
         self.assertEqual(digest, hashlib.sha256(self.seed.read_bytes()).digest())
 
+    def test_repair_closed_slots_preserves_concurrent_updates(self):
+        data.store("spot", series(3)[[0,2]])
+        def get_rows(base, endpoint, **kw):
+            if endpoint=="time":
+                return {"serverTime":START+3*MINUTE+1}
+            self.assertEqual(kw["interval"],"1m")
+            self.assertEqual(kw["startTime"],START+MINUTE)
+            self.assertEqual(kw["endTime"],START+MINUTE)
+            data.store("spot",series(3)[1:2])
+            return [api_row(START+MINUTE)]
+        with patch.dict(ingest.FIRST,spot=START), patch.object(ingest,"api",side_effect=get_rows), \
+                patch.object(ingest,"archive",side_effect=AssertionError):
+            self.assertEqual(ingest.repair("spot")["1m"],[1,1])
+            self.assertEqual(ingest.repair("spot")["1m"],[0,0])
+        np.testing.assert_equal(data.load("spot","1m")[:,:10],series(3))
+
+    def test_repair_refuses_empty_minute_store(self):
+        with patch.object(ingest,"api",return_value={"serverTime":START}), self.assertRaises(ValueError):
+            ingest.repair("spot")
+
+    def test_health_and_listing_coverage(self):
+        data.store("spot",series(3)[[0,2]])
+        with patch.dict(data.LISTED,spot=START-MINUTE), patch.object(data,"now",return_value=START+4*MINUTE):
+            m = data.status()[0]
+            self.assertEqual((m["expected"],m["gaps"],m["missing"],m["coverage"]),(5,1,3,40.0))
+            data.event("spot","backfill")
+            self.assertFalse(data.health()["collector_ok"])
+            data.event("spot","rest")
+            self.assertTrue(data.health()["collector_ok"])
+            self.assertIsNone(data.health()["last_backup"])
+            self.assertGreater(data.health()["free_bytes"],0)
+            ingest.canonical([["invalid"]],"test")
+            self.assertEqual(data.health()["quarantined"],1)
+        self.assertFalse(data.health()["collector_ok"])
+
     def test_seed_isolated_status_and_months(self):
         data.bootstrap()
         status = data.status()
@@ -144,7 +179,7 @@ class DataTests(unittest.TestCase):
         a = ingest.canonical([api_row(START),wrong,shifted,partial,valid], "2017-12")
         np.testing.assert_equal(a[:,0],[START, START+4*MINUTE])
         file, = (self.base/"quarantine").glob("*.jsonl")
-        self.assertEqual([json.loads(s)["raw"] for s in file.read_text().splitlines()],
+        self.assertEqual([json.loads(s)["raw"] for s in file.read_text(encoding="utf-8").splitlines()],
                          [wrong,shifted,partial])
 
     def test_native_quarters_partition_and_preserve_missing_minutes(self):
@@ -252,11 +287,14 @@ class DataTests(unittest.TestCase):
     def test_backup_restore_and_retention(self):
         rows = series(6)
         data.store("spot", rows)
+        ingest.canonical([["invalid"]],"backup")
         for i in range(8):
             with patch.object(data, "now", return_value=START+i*data.DAY):
                 ingest.backup()
         paths = sorted((self.base/"backups").iterdir())
         self.assertEqual(len(paths),7)
+        self.assertIsNotNone(data.health()["last_backup"])
+        self.assertEqual(len(list((paths[-1]/"quarantine").glob("*.jsonl"))),1)
         data.store("spot", series(8))
         with patch.dict(os.environ, {"BTC_DATA_DIR":str(paths[-1])}):
             np.testing.assert_equal(data.load("spot", "1m")[:,:10], rows)

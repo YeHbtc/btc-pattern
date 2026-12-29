@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 from scipy.ndimage import maximum_filter1d, minimum_filter1d
@@ -687,10 +687,18 @@ def _detail(s, row):
                 notes=_explain(x, q, parts, regime, s.weights), **_excursions(x[-1, 4], f))
 
 
+BEIJING = timezone(timedelta(hours=8))
+
+
+def beijing_time(open_ms):
+    """Calendar labels only. Candle boundaries and API timestamps stay unchanged."""
+    return datetime.fromtimestamp(open_ms / 1000, tz=BEIJING)
+
+
 def _heatmap(matches):
     grouped = defaultdict(list)
     for item in matches:
-        dt = datetime.fromtimestamp(item['end']/1000, tz=timezone.utc)
+        dt = beijing_time(item['end'])
         grouped[dt.year, dt.month].append(item)
     rows = []
     for (year, month), group in sorted(grouped.items()):

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import time
 import uuid
@@ -14,8 +15,14 @@ import uuid
 import duckdb
 import numpy as np
 
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
+
 ROOT = Path(__file__).resolve().parent
 MARKETS = ("spot",)
+LISTED = {"spot": 1502942400000}
 MINUTE = 60_000
 HOUR = 60 * MINUTE
 DAY = 24 * HOUR
@@ -53,8 +60,13 @@ def now():
 def lock(name="writer", shared=False):
     base = root()
     base.mkdir(parents=True, exist_ok=True)
-    with (base / f".{name}.lock").open("a") as file:
-        fcntl.flock(file, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+    with (base / f".{name}.lock").open("a+b") as file:
+        if os.name == "nt":
+            # Windows serializes local readers. Closing the handle releases the lock.
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(file, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
 
 
@@ -190,14 +202,15 @@ def _save(db, conn, market, iv, part, a):
     finally:
         conn.unregister("batch")
     # No reader can see a new path until the manifest transaction commits.
-    with path.open("rb") as f:
+    with path.open("rb+") as f:
         os.fsync(f.fileno())
     db.execute("INSERT OR REPLACE INTO shards VALUES(?,?,?,?,?,?,?,?,?,?)",
                (market, iv, part, file, digest, len(a), int(a[0, 0]),
                 int(a[-1, 0]), int(a[-1, 9]), now()))
 
 
-def _store(db, conn, market, rows, interval):
+def _store(db, conn, market, rows, interval, *, fill_only=False):
+    combine = _fill_closed if fill_only else _merge
     derived_hours = interval in ("1m","15m")
     if derived_hours:
         buckets = _months(rows[:, 0])
@@ -205,7 +218,7 @@ def _store(db, conn, market, rows, interval):
         for bucket in np.unique(buckets):
             part = str(bucket)
             old = _get(db, conn, market, interval, part)
-            a = _merge(old, rows[buckets == bucket])
+            a = combine(old, rows[buckets == bucket])
             if np.array_equal(a, old):
                 continue
             _save(db, conn, market, interval, part, a)
@@ -221,7 +234,7 @@ def _store(db, conn, market, rows, interval):
         rows = np.concatenate(more_hours)
         interval = "1h"
     previous = _get(db, conn, market, interval)
-    merged = _fill_closed(previous, rows) if derived_hours else _merge(previous, rows)
+    merged = _fill_closed(previous, rows) if derived_hours else combine(previous, rows)
     if np.array_equal(merged, previous):
         return
     _save(db, conn, market, interval, "all", merged)
@@ -248,12 +261,12 @@ def _collect_unused():
                 file.unlink(missing_ok=True)
 
 
-def store(market, rows, interval="1m", task=None):
+def store(market, rows, interval="1m", task=None, *, fill_only=False):
     if market not in MARKETS or interval not in ("1m", *NATIVE):
         raise ValueError("未知市场或基础周期")
     with lock():
         with database() as db, engine() as conn:
-            _store(db, conn, market, validate(rows, interval), interval)
+            _store(db, conn, market, validate(rows, interval), interval, fill_only=fill_only)
             if task:
                 db.execute("INSERT OR REPLACE INTO progress VALUES(?,?)", (task, now()))
         _collect_unused()
@@ -329,6 +342,29 @@ def load(market, interval, start=None, end=None, limit=None, *, forward=False, a
         return out
 
 
+@lru_cache(maxsize=4)
+def _rejections(folder, mtime):
+    # Files are immutable and installed by rename. Count records, not missing slots.
+    total = 0
+    for path in folder.glob("*.jsonl"):
+        with path.open("rb") as stream:
+            total += sum(1 for _ in stream)
+    return total
+
+
+def health():
+    base = root()
+    with database() as db:
+        feed = db.execute("SELECT MAX(updated) FROM events WHERE market='spot' "
+                          "AND channel IN ('websocket','rest') AND error IS NULL").fetchone()[0]
+    folder = base / "quarantine"
+    rejected = _rejections(folder, folder.stat().st_mtime_ns) if folder.is_dir() else 0
+    backups = (base / "backups").glob("????-??-??/.btc-backup")
+    latest = max((p.stat().st_mtime_ns // 1_000_000 for p in backups if p.is_file()), default=None)
+    return dict(collector_ok=feed is not None and 0 <= now()-feed < 180_000,
+                last_backup=latest, free_bytes=shutil.disk_usage(base).free, quarantined=rejected)
+
+
 def status():
     """JSON-safe interval coverage, internal gaps and independent feed health."""
     with database() as db:
@@ -337,8 +373,12 @@ def status():
         for m in MARKETS:
             events = db.execute("SELECT * FROM events WHERE market=?", (m,)).fetchall()
             errors = {e["channel"]: e["error"] for e in events if e["error"]}
-            beat = max((e["updated"] for e in events), default=None)
+            beat = max((e["updated"] for e in events if e["channel"] in ("rest","websocket")), default=None)
+            span = np.array([LISTED[m], now()])
             for iv in INTERVALS:
+                left, _ = _bounds(span, iv)
+                expected = (int(np.diff(_months(left).astype("int64"))[0]) if iv == "1M"
+                            else int((left[1]-left[0]) // STEP[iv]))
                 n, first, last, closed, updated = db.execute(
                     "SELECT COALESCE(SUM(n),0),MIN(first),MAX(last),MAX(closed),MAX(updated) "
                     "FROM shards WHERE market=? AND iv=?", (m, iv)).fetchone()
@@ -354,7 +394,9 @@ def status():
                     stale = closed + 1 < current
                 result.append(dict(market=m, interval=iv, count=n, first_time=first,
                                    last_time=last, close_time=closed, updated_at=updated,
-                                   gaps=gaps, stale=stale, heartbeat=beat, errors=errors,
+                                   gaps=gaps, expected=expected, missing=max(0, expected-n),
+                                   coverage=min(100., n*100./expected) if expected > 0 else None,
+                                   stale=stale, heartbeat=beat, errors=errors,
                                    error=" | ".join(errors.values()) or None,
                                    auxiliary={}))
     return result

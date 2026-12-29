@@ -29,7 +29,7 @@ from data import MINUTE, HOUR, DAY
 
 BASE = {"spot": "https://api.binance.com/api/v3"}
 STREAM = {"spot": "wss://stream.binance.com:9443/ws/btcusdt@kline_1m"}
-FIRST = {"spot": 1502942400000}  # 2017-08-17 04:00 UTC
+FIRST = data.LISTED
 ARCHIVE = "https://data.binance.vision/data"
 LOG = logging.getLogger("btc")
 ACCESS_ERRORS = (401, 403, 418, 429, 451)
@@ -266,13 +266,13 @@ def repair_native(market, label, left, right, boundary, today, stop, *, allow_re
             rows = data.EMPTY
         repairs = rows[np.isin(rows[:,0], missing)]
         if len(repairs):
-            data.store(market, repairs, iv)
+            data.store(market, repairs, iv, fill_only=True)
             LOG.info("%s %s 使用原生归档补齐 %s 根", label, iv, len(repairs))
         if allow_rest and len(repairs) < len(missing):
             try:
                 extra = remaining_native(market, iv, np.setdiff1d(missing, repairs[:, 0]))
                 if len(extra):
-                    data.store(market, extra, iv)
+                    data.store(market, extra, iv, fill_only=True)
                     LOG.info("%s %s 使用现货 REST 补齐 %s 根", label, iv, len(extra))
             except SOURCE_ERRORS as exc:
                 LOG.warning("%s %s 原生 REST 不可用：%s", label, iv, exc)
@@ -316,7 +316,7 @@ def backfill(market, start=None, end=None, archives_only=False, native=True):
                                   allow_rest=not (archives_only or unavailable))
                 continue
             if len(batch):
-                data.store(market, batch)
+                data.store(market, batch, fill_only=True)
             saved = data.load(market, "1m", left, right, auxiliary=False)
         gaps = holes(saved, left, right)
         if gaps and not archives_only and not unavailable:
@@ -333,7 +333,7 @@ def backfill(market, start=None, end=None, archives_only=False, native=True):
                     repaired.append(rows)
                 time.sleep(0.2)
             if repaired:
-                data.store(market, np.concatenate(repaired))
+                data.store(market, np.concatenate(repaired), fill_only=True)
                 saved = data.load(market, "1m", left, right, auxiliary=False)
         short = (right - left) // MINUTE - len(saved)
         missing += short
@@ -349,6 +349,48 @@ def backfill(market, start=None, end=None, archives_only=False, native=True):
         raise ValueError(f"历史区间存在 {missing} 个缺失分钟，保留可用数据")
 
 
+def repair(market):
+    """Check closed slots in an initialized store. Never replay full archives."""
+    stop = min(data.now(), int(api(BASE[market], "time")["serverTime"])) // MINUTE * MINUTE
+    start = FIRST[market]
+    # A new or seriously incomplete installation needs the archive importer.
+    # Refuse to turn a daily check into thousands of REST calls.
+    with data.database() as db:
+        n = db.execute("SELECT COALESCE(SUM(n),0) FROM shards WHERE market=? AND iv='1m'",
+                       (market,)).fetchone()[0]
+    if not n or (stop-start)//MINUTE - n > 100_000:
+        raise ValueError("分钟库尚未初始化或大段缺失，请核对后按月使用 backfill")
+    checked = {}
+    for iv in data.INTERVALS:
+        first, last = map(int, data._bounds(np.array([start,stop]), iv)[0])
+        before = received = 0
+        for label, left, right, _ in month_windows(first,last):
+            if iv == "1M":
+                slots = np.array([left])
+            else:
+                width = data.STEP[iv]
+                aligned = left + (data.ANCHOR.get(iv,0)-left) % width
+                slots = np.arange(aligned,right,width,dtype="int64")
+            if not len(slots):
+                continue
+            bars = data.load(market,iv,left,right,auxiliary=False)
+            missing = np.setdiff1d(slots,bars[:,0],assume_unique=True)
+            if not len(missing):
+                continue
+            rows = remaining_native(market,iv,missing)
+            if len(rows):
+                # The live collector may have filled a slot during the network call.
+                data.store(market,rows,iv,fill_only=True)
+            before += len(missing)
+            received += len(rows)
+            LOG.info("repair %s %s missing=%d returned=%d",label,iv,len(missing),len(rows))
+        checked[iv] = [before,received]
+    # Outages without exchange rows remain visible as gaps, separate from feed errors.
+    data.event(market, "backfill")
+    LOG.info("repair [missing, returned] %s", checked)
+    return checked
+
+
 def update(market, lookback=24):
     """Rolling overlap repairs missed WebSocket closes. Limit work per run."""
     now = min(data.now(), int(api(BASE[market], "time")["serverTime"]))
@@ -362,7 +404,7 @@ def update(market, lookback=24):
         if len(rows):
             additions.append(rows)
     if additions:
-        data.store(market, np.concatenate(additions))
+        data.store(market, np.concatenate(additions), fill_only=True)
     # Another writer (WebSocket) may have filled one of our gaps in the meantime.
     short = (end - begin) // MINUTE - len(data.load(market, "1m", begin, end, auxiliary=False))
     if short:
@@ -416,7 +458,7 @@ async def listen(market):
                         live(market, float(message["k"]["c"]), t)
                         last_write = t
                     if rows is not None:
-                        await asyncio.to_thread(data.store, market, rows)
+                        await asyncio.to_thread(data.store, market, rows, fill_only=True)
                         data.event(market, "websocket")
                     delay = 2
         except Exception as exc:
@@ -460,6 +502,11 @@ def backup():
                     os.link(data.root() / "bars" / file, path / file)
             finally:
                 dest.close()
+            rejected = data.root() / "quarantine"
+            if rejected.is_dir():
+                (staging / "quarantine").mkdir()
+                for file in rejected.glob("*.jsonl"):
+                    os.link(file, staging / "quarantine" / file.name)
             (staging / ".btc-backup").touch()
             os.replace(staging, target)
         finally:
@@ -475,11 +522,13 @@ def backup():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("backfill", "update", "daemon", "backup", "bootstrap"):
+    for name in ("backfill", "repair", "update", "daemon", "backup", "bootstrap"):
         p = commands.add_parser(name)
         if name in ("backup", "bootstrap"):
             continue
         p.add_argument("--market", choices=data.MARKETS, default="spot")
+        if name == "repair":
+            continue
         if name == "backfill":
             p.add_argument("--start", type=date_ms, metavar="YYYY-MM-DD")
             p.add_argument("--end", type=date_ms, metavar="YYYY-MM-DD")
@@ -488,6 +537,10 @@ def main():
         else:
             p.add_argument("--hours", type=int, choices=range(1, 745), metavar="1..744", default=24)
     args = parser.parse_args()
+    if args.command == "repair":
+        if not (data.root() / "catalog.sqlite3").is_file():
+            parser.error("请先初始化行情库")
+        return int(not report(args.market, "repair", repair, args.market))
     data.bootstrap()
     if args.command == "bootstrap":
         return 0

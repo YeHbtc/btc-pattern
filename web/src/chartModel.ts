@@ -24,6 +24,17 @@ export function advance(ms: number, interval: string, n: number) {
   return ms + n * Number(interval.slice(0,-1)) * unit * 1000
 }
 
+// A brush sets the right edge of the preset window. Never shorten the
+// query near the start of the data or silently bridge a missing candle.
+export function endingWindow(candles:Bar[], endIndex:number, length:number, interval:string) {
+  const first=endIndex-length+1
+  if(!Number.isInteger(length)||length<1||first<0||!candles[first]||!candles[endIndex])return null
+  for(let i=first+1;i<=endIndex;i++){
+    if(candles[i][0]!==advance(candles[i-1][0],interval,1))return null
+  }
+  return {start:candles[first][0],end:candles[endIndex][0],length}
+}
+
 function logStd(bars: Bar[]) {
   if (bars.length < 3) return 0
   const mean = Math.log(last(bars)[4] / bars[0][4]) / (bars.length - 1)
