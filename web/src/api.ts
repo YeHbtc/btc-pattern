@@ -17,6 +17,9 @@ export const labels:Record<string,string> = {
 export const modes=['price','candle','volume','elastic','combined','vector']
 export const defaults = {price:35,elastic:20,candle:15,volume:15,volatility:10,change:5}
 export const fmt=(n:number,d=2)=>Number.isFinite(n)?n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d}):'—'
+// Round at the UI boundary only. Quote payloads, exports and matches retain decimals.
+const wholePrice=new Intl.NumberFormat('en-US',{maximumFractionDigits:0})
+export const priceText=(value?:number)=>Number.isFinite(value)?wholePrice.format(value!):'—'
 export const pct=(n:number)=>Number.isFinite(n)?(n>0?'+':'')+fmt(n)+'%':'—'
 // Price bars and API boundaries always use exchange epoch milliseconds. Only
 // format and parse wall-clock values here, independent of the browser's zone.

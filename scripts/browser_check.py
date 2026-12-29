@@ -10,6 +10,7 @@ from fnmatch import fnmatchcase
 from urllib.parse import urlsplit
 import os,time,shutil
 from pathlib import Path
+from decimal import Decimal, ROUND_HALF_UP
 OUTPUT=Path(os.getenv('BTC_SCREENSHOTS','runtime/checks'))
 URL=os.getenv('BTC_BASE_URL','http://127.0.0.1:18742/').rstrip('/')+'/'
 INTERVALS={'1M':'月 K','1w':'周 K','1d':'日 K','4h':'4H','1h':'1H','15m':'15m'}
@@ -60,11 +61,23 @@ def check_consensus(p,board):
 def check_samples(p, result, selected=1):
     size = len(result['matches'])
     assert 1<=size<=10 and result['options']['count']==10
-    expect(p.locator('.pc-samples .pc-selected')).to_have_attribute('data-rank', str(selected))
-    curves = p.locator('.pc-samples .pc-curve')
-    expect(curves).to_have_count(size-1)
-    ranks = [int(item.get_attribute('data-rank')) for item in curves.all()]
-    assert sorted(ranks+[selected])==list(range(1,size+1))
+    expect(p.locator('.pc-samples,.pc-ranks,.pc-key,[aria-label="历史样本图例"]')).to_have_count(0)
+    expect(p.locator('.matchtable tbody tr')).to_have_count(size)
+    expect(p.locator('.matchtable .picked td').first).to_have_text(f'{selected:02d}')
+    expect(p.locator('.dates .amber')).to_contain_text('历史 #'+str(selected))
+
+
+def price_text(value):
+    return f"{Decimal(str(value)).quantize(Decimal(1), rounding=ROUND_HALF_UP):,}"
+
+
+def check_view(p):
+    # Check the plotted pane, excluding the price axis and any page margins.
+    p.wait_for_function("""()=>{
+        const line=document.querySelector('.pc-line:not(.event)');
+        const plot=document.querySelector('.pc-host canvas');
+        return line && plot?.clientWidth && Math.abs(line.offsetLeft/plot.clientWidth-.70)<.015
+    }""",timeout=8000)
 
 
 def match_result(p,action,iv,engine='price',preview=False,inspect=False):
@@ -91,6 +104,25 @@ def run(b,size,cases,posts):
     p=b.new_page(viewport={'width':width,'height':844 if mobile else 1050},device_scale_factor=1,
                  is_mobile=mobile,has_touch=mobile,locale='zh-CN',timezone_id='America/Los_Angeles' if mobile else 'UTC')
     errors=[];res=[];boards=[];digests={}
+    # Record rendered axis labels and faint comparison lines on each chart canvas.
+    p.add_init_script("""{
+      const ctx=CanvasRenderingContext2D.prototype;
+      const {fillText,stroke,moveTo}=ctx;
+      ctx.fillText=function(text,...args){
+        if(this.canvas.clientWidth<140 && /^[0-9,]+([.][0-9]+)?$/.test(text)){
+          const ticks=this.canvas.ticks??=new Set();
+          ticks.add(String(text));
+        }
+        return fillText.call(this,text,...args)
+      };
+      ctx.moveTo=function(x,y){this.startX=x;return moveTo.call(this,x,y)};
+      ctx.stroke=function(...args){
+        if(this.strokeStyle==='rgba(166, 166, 166, 0.15)'){
+          this.canvas.compareAt=this.startX/this.canvas.width
+        }
+        return stroke.apply(this,args)
+      };
+    }""")
     limit=int(os.getenv('BTC_POSTS_PER_MINUTE','29'))
     def pace():
         if limit>0 and len(posts)>=limit:
@@ -152,7 +184,9 @@ def run(b,size,cases,posts):
         expect(p.locator('.pc-readout')).to_contain_text('北京时间')
         expect(p.locator('.pc-readout')).to_contain_text(dt(a))
         expect(p.locator('.pc-readout')).to_contain_text('历史 '+dt(m['end']))
-        expect(p.locator('.pc-readout')).to_contain_text(f"{q[-1][4]:,.2f}")
+        expect(p.locator('.pc-readout b').nth(3)).to_have_text(price_text(q[-1][4]))
+        expect(p.locator('.pc-readout')).to_contain_text(' · '+price_text(m['bars'][-1][4])+' ')
+        check_view(p)
         high=max(m['future'],key=lambda b:b[2]);low=min(m['future'],key=lambda b:b[3])
         for i,target in enumerate((high,low)):
             title=p.locator('.pc-events button').nth(i).get_attribute('title')
@@ -176,6 +210,11 @@ def run(b,size,cases,posts):
             return [n.width,n.height,gold,col,h];
         }''')
         assert canv[2]>10 and canv[3]>10,canv
+        ticks=p.locator('.pc-host canvas').evaluate_all('cs=>cs.flatMap(c=>Array.from(c.ticks??[]))')
+        assert ticks and all('.' not in t for t in ticks), ticks
+        if len(result['matches'])>1:
+            x=p.locator('.pc-host canvas').first.evaluate('c=>c.compareAt')
+            assert x is not None and abs(x-.70)<.015,(itv,mode,x)
         # Separate ranking modes can legitimately select the same path. Reused
         # pixels must always correspond to exactly the same underlying series.
         pixels=(canv[0],canv[1],canv[4])
@@ -319,9 +358,17 @@ def regression(b):
         second();chart(True,False)
         check_samples(p,saved,2)
         last=len(saved['matches'])
-        p.locator(f'.pc-samples .pc-curve[data-rank="{last}"]').click()
+        p.locator('.matchtable tbody tr').nth(last-1).click()
         expect(picked).to_have_text(f"{last:02d}")
         check_samples(p,saved,last)
+        check_view(p)
+        p.get_by_role('button',name='看全',exact=True).click()
+        p.wait_for_function("""()=>{
+          const line=document.querySelector('.pc-line:not(.event)')
+          return line && line.offsetLeft/document.querySelector('.pc-host canvas').clientWidth>.78
+        }""")
+        p.get_by_role('button',name='还原视野',exact=True).click()
+        check_view(p)
         second()
         candles.click();split.click();chart(False,True)
         for iv in INTERVALS:
@@ -373,7 +420,7 @@ def regression(b):
             if i:expect(p.locator('.pc-caption')).to_contain_text(f'已揭晓 {i} 根')
             p.evaluate('() => window.testTrade()')
             expect(p.locator('.quote')).to_contain_text('查询收盘')
-            expect(p.locator('.quote strong')).to_have_text(f"{replay['query'][-1][4]:,.2f}")
+            expect(p.locator('.quote strong')).to_have_text(price_text(replay['query'][-1][4]))
             expect(p.locator('.market-metrics,.countdown,.pc-live,.preview-toggle,.scan-progress,.consensus')).to_have_count(0)
         step=p.get_by_role('button',name='下一根',exact=True)
         revealed(0);step.click();revealed(1)
@@ -424,9 +471,11 @@ def preview_checks(b,mobile):
         bar=p.wait_for_function("""iv=>{
           const q=window.lastQuote,b=q?.bars?.[iv];
           if(!b)return false;
-          const fmt=v=>v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+          const fmt=(v,d=0)=>v.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
+          const stats=[...document.querySelectorAll('.market-metrics strong')];
           const fields=[...document.querySelectorAll('.pc-live b')];
-          return fields.length===5 && fields.every((f,i)=>f.textContent===fmt(b[i+1])) &&
+          return fields.length===5 && fields.every((f,i)=>f.textContent===fmt(b[i+1],i===4?2:0)) &&
+                 stats[1]?.textContent===fmt(q.high24) && stats[2]?.textContent===fmt(q.low24) &&
                  document.querySelector('.quote strong')?.textContent===fmt(q.price) && b;
         }""",arg=iv).json_value()
         expect(live).to_contain_text(dt(bar[0])+' 北京时间')
@@ -434,7 +483,8 @@ def preview_checks(b,mobile):
         p.mouse.move(2,2)
         expect(p.locator('.pc-readout')).to_contain_text(dt(result['asof'])+' 北京时间')
         values=p.locator('.pc-readout b').all_text_contents()
-        assert len(values)==5 and all(abs(float(v.replace(',',''))-n)<.0051 for v,n in zip(values,result['query'][-1][1:]))
+        assert len(values)==5 and values[:4]==[price_text(n) for n in result['query'][-1][1:5]]
+        assert abs(float(values[4].replace(',',''))-result['query'][-1][5])<.0051
         return bar
     def verify_snapshot(r,base):
         p.mouse.move(2,2)

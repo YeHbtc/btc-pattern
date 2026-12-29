@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import {ref, shallowRef, reactive, shallowReactive, computed, onMounted, onUnmounted, defineAsyncComponent, nextTick} from 'vue'
+import {ref, shallowRef, reactive, shallowReactive, computed, onMounted, onUnmounted, defineAsyncComponent} from 'vue'
 import {ScanLine,Layers3,History,Database,ArrowRight,BookmarkPlus,BookMarked,Download,SlidersHorizontal,RotateCcw,Search,ChevronRight,RefreshCw,TriangleAlert,X,Play,Pause,StepForward,FolderOpen,ChevronDown} from 'lucide-vue-next'
 import PatternChart from './PatternChart.vue'
 import MarketHeadline from './MarketHeadline.vue'
 import PreviewInfo from './PreviewInfo.vue'
-import {advance,sampleColor} from './chartModel'
+import {advance} from './chartModel'
 import {timeframes,timeframe,api,labels,bars,defaults,saveBook,modes,dt,pct,inputDate,fmt,side,utc,bjtDay,bjtHeatmap,url,download,openAt,type Bar,type Dict,type Market,type Bookmark,type Quote} from './api'
 
 const AnalysisPlot=defineAsyncComponent(()=>import('./AnalysisPlot.vue'))
@@ -13,7 +13,6 @@ const icons=[Layers3,History,Database]
 const page=ref(1), market:Market='spot', interval=ref('1h')
 const quickModes=modes.filter(m=>m!=='vector')
 const sampleLimit=10
-const rail=ref<HTMLElement>()
 const previewTabs=reactive(new Set<string>())
 const inspect=shallowRef<{row:Dict,from:string}|undefined>()
 const preview=computed(()=>page.value===1&&!inspect.value&&previewTabs.has(interval.value))
@@ -290,20 +289,10 @@ function focus(v:{from:number,to:number}){
   Object.assign(opts.value,{emphasis:'focus',focusL:v.from,focusR:v.to})
   void run()
 }
-function choose(i:number,fromChart=false){
+function choose(i:number){
   if(busy.value||!result.value?.matches[i])return
   view.value.index=i
-  if(fromChart){
-    // Scroll just the ranking pane. Preserve the user's viewport and chart zoom.
-    void nextTick(()=>{
-      const box=rail.value,row=box?.querySelector('.picked')
-      if(!box||!row)return
-      const bounds=box.getBoundingClientRect(),item=row.getBoundingClientRect()
-      const top=bounds.top+(box.querySelector('thead')?.clientHeight||0)
-      if(item.top<top)box.scrollTop+=item.top-top
-      else if(item.bottom>bounds.bottom)box.scrollTop+=item.bottom-bounds.bottom
-    })
-  }else if(window.innerWidth<970)document.querySelector('.graph')?.scrollIntoView({behavior:'smooth'})
+  if(window.innerWidth<970)document.querySelector('.graph')?.scrollIntoView({behavior:'smooth'})
 }
 async function check(){
   const target=view.value
@@ -540,7 +529,7 @@ onUnmounted(()=>{
     </div>
    </div>
    <div class="scope">
-    <div><strong>{{timeframe[interval]}} · 固定 {{fixedLength}} 根</strong><small>回看 {{duration(fixedLength)}} · 随后观察 {{horizon(fixedLength)}} 根（{{duration(horizon(fixedLength))}}）</small></div>
+    <div><strong>{{timeframe[interval]}} · 固定匹配 {{fixedLength}} 根</strong><small>回看 {{duration(fixedLength)}} · 随后观察 {{horizon(fixedLength)}} 根（{{duration(horizon(fixedLength))}}）</small></div>
     <div v-if="!preview" class="cutoff">
      <label>截止开盘 · 北京时间<input type="datetime-local" v-model="opts.end" :max="inputDate(status?.last_time)" :min="inputDate(status?.first_time)"></label>
      <button v-if="opts.end||saved.end" type="button" @click="opts.end='';run()" class="link">最新已收盘</button>
@@ -590,7 +579,7 @@ onUnmounted(()=>{
     <PatternChart :key="key+(preview?query[0]?.[0]:result.id)" :state-key="key" :fixed-length="fixedLength"
      :query="query" :matches="result.matches" :history="chosen?.bars" :future="chosen?.future" :actual="revealed" :context="view.context"
      :interval="interval" :replay="page===2" :live-bar="liveBar" :preview="preview" :read-only="!!inspect"
-     @choose="choose($event,true)" @select="brush" @focus-range="focus" @load-earlier="earlier"/>
+     @select="brush" @focus-range="focus" @load-earlier="earlier"/>
     <div class="transport flex" v-if="page===2">
       <button @click="stop();view.reveal=0" title="重新开始"><RotateCcw :size="15"/></button>
       <button class="primary" @click="playing?stop():step('play')"><component :is="playing?Pause:Play" :size="15"/>{{playing?'暂停':'播放实际走势'}}</button>
@@ -618,20 +607,20 @@ onUnmounted(()=>{
     <button class="ghost" @click="exportCsv"><Download :size="14"/> CSV</button>
    </div>
    <small class="sample-count">独立样本 {{result.matches.length}} / {{sampleLimit}} 段 · {{fmt(result.candidates,0)}} 个候选</small>
-   <div class="scroll matchtable rail" ref="rail">
+   <div class="scroll matchtable rail">
     <table>
      <thead><tr><th>#</th><th>历史终点 · 北京时间</th><th>相似分</th><th>随后 {{saved.horizon}} 根</th></tr></thead>
      <tbody>
       <tr v-for="(r,i) in result.matches" :key="r.end" tabindex="0" :class="{picked:index===Number(i)}"
        :aria-current="index===Number(i)" @click="choose(Number(i))" @keydown.enter="choose(Number(i))" @keydown.space.prevent="choose(Number(i))">
-       <td :style="{'--path-color':index===Number(i)?'var(--gold)':sampleColor(Number(i)+1)}">{{String(Number(i)+1).padStart(2,'0')}}</td><td>{{dt(r.end)}}</td>
+       <td :style="{'--path-color':index===Number(i)?'var(--gold)':'#a6a6a6'}">{{String(Number(i)+1).padStart(2,'0')}}</td><td>{{dt(r.end)}}</td>
        <td class="amber">{{fmt(r.score,1)}}</td><td :class="side(r.ret)">{{pct(r.ret)}}</td>
        <td class="risk-row"><span>{{r.pattern?.name}} · {{r.length}} 根</span><span>最大下跌 {{pct(r.mae)}}　回撤 {{pct(r.drawdown)}}</span></td>
       </tr>
      </tbody>
     </table>
    </div>
-   <p class="hint">按相似分排序 · 选中样本用金色蜡烛显示<span v-if="result.matches.length>1">，其余 {{result.matches.length-1}} 段用曲线显示</span></p>
+   <p class="hint">点击排名切换金色蜡烛。<span v-if="result.matches.length>1">灰线仅显示其他样本的历史后续。</span></p>
   </aside>
  </div>
  <section class="panel" v-if="page===2&&result">

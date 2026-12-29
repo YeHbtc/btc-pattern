@@ -18,8 +18,8 @@ import {
   PriceScaleMode, createSeriesMarkers, type Time, type IChartApi, type ISeriesApi, type IPriceLine, type UTCTimestamp,
 } from 'lightweight-charts'
 import { Camera, ChevronLeft, Maximize2, Minimize2, MoveHorizontal, RotateCcw, ZoomIn, ZoomOut, Check, X } from 'lucide-vue-next'
-import { last, project, projectLive, endingWindow, type Bar, type Point, type Landmark, type Sample } from './chartModel'
-import { dt as date, type Dict } from './api'
+import { last, project, projectLive, endingWindow, type Bar, type Point, type Landmark, marketRange, fullRange, comparisonStroke } from './chartModel'
+import { dt as date, fmt, priceText, type Dict } from './api'
 
 const props = withDefaults(defineProps<{
   query: Bar[], history?: Bar[], future?: Bar[], actual?: Bar[], context?: Bar[], interval: string, replay?: boolean
@@ -28,16 +28,14 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   select:[range:{start:number,end:number,length:number}],
   focusRange:[range:{from:number,to:number}],
-  choose:[index:number],
   loadEarlier:[]
 }>()
 const canLoad = !!getCurrentInstance()?.vnode.props?.onLoadEarlier
 const canFocus = !!getCurrentInstance()?.vnode.props?.onFocusRange
 
 const utc = (ms:number) => (ms/1000) as UTCTimestamp
-const fmt = (v:number) => Number.isFinite(v) ? v.toLocaleString('en-US',{ maximumFractionDigits:2, minimumFractionDigits:2 }) : '—'
 const pct = (v:number) => (v>0?'+':'')+v.toFixed(2)+'%'
-const cash = (v:number) => mapping.value === 'percent' ? pct(v) : fmt(v)
+const cash = (v:number) => mapping.value === 'percent' ? pct(v) : priceText(v)
 const candle = (p:Point) => ({ time:utc(p.time),open:p.candle[1],high:p.candle[2],low:p.candle[3],close:p.candle[4] })
 const line = (p:Point) => ({time:utc(p.time),value:p.candle[4]})
 const host = ref<HTMLDivElement>()
@@ -83,18 +81,9 @@ const validFocus = computed(()=>!!brush.value && brush.value.from>=1 && brush.va
 let chart:IChartApi|undefined
 let current:ISeriesApi<'Candlestick'>|undefined, volume:ISeriesApi<'Histogram'>|undefined
 let grid:ISeriesApi<'Line'>|undefined
-const curves=new Map<number,ISeriesApi<'Line'>>()
 let paintLive:(()=>void)|undefined
 let ro:ResizeObserver|undefined, request=0, oldOverflow='', activePointer:number|undefined
 const green='#22cbaa', red='#ef6473', gold='#f8b85a', amber='rgba(234,158,66,0.65)', snapshot='#94c6ff'
-
-function emphasize(sample:Sample,on:boolean){
-  curves.get(sample.rank)?.applyOptions({color:on?sample.color:sample.color+'99',lineWidth:on?2:1})
-}
-function choose(sample:Sample){
-  if(sample.selected)overlayCandles.value=true
-  else emit('choose',sample.rank-1)
-}
 
 function locate(){
   if(!chart) return
@@ -118,16 +107,18 @@ function schedule(){
   if(request) return
   request=requestAnimationFrame(()=>{request=0;locate()})
 }
-function reset(){
-  const {prefix,grid} = model.value
-  if(!chart || !grid.length) return
-  const extra = Math.max(2,Math.round((grid.length-prefix)*.035))
-  chart.timeScale().setVisibleLogicalRange({from:prefix-extra,to:grid.length-1+extra})
+function setRange(all:boolean){
+  const {candles,prefix,grid}=model.value
+  if(!chart || !candles.length) return
+  const end=candles.length-1
+  chart.timeScale().setVisibleLogicalRange(all ? fullRange(prefix,end,grid.length-1) : marketRange(end))
   chart.priceScale('right').applyOptions({autoScale:true})
   if(dual.value) chart.priceScale('right',1).applyOptions({autoScale:true})
   if(mapping.value==='raw' && !dual.value && showCurrent.value) chart.priceScale('left').applyOptions({autoScale:true})
   schedule()
 }
+function reset(){setRange(false)}
+function showAll(){setRange(true)}
 function zoom(factor:number){
   if(!chart) return
   const view=chart.timeScale().getVisibleLogicalRange()
@@ -140,7 +131,7 @@ function reveal(landmark:Landmark){
   pointed.value=landmark
   if(chart){
     const pos=chart.timeScale().timeToCoordinate(utc(landmark.time))
-    if(pos==null || pos<0 || pos>chart.timeScale().width()) reset()
+    if(pos==null || pos<0 || pos>chart.timeScale().width()) showAll()
   }
   schedule()
 }
@@ -202,7 +193,6 @@ function rebuild(keepView=false){
   if (!host.value) return
   const prev=keepView ? chart?.timeScale().getVisibleLogicalRange() : null
   chart?.remove()
-  curves.clear()
   chart=undefined; current=undefined; volume=undefined; grid=undefined; paintLive=undefined
   cursor.value=undefined; pointed.value=undefined; drawing.value=false
   startIx.value=endIx.value=-1
@@ -213,7 +203,7 @@ function rebuild(keepView=false){
   const originalAxis=mapping.value==='raw' && !dual.value && showCurrent.value && showHistory.value && hasMatch.value
   const scales = { borderVisible:false, mode:log.value && !percent ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal,
     scaleMargins:{top:.1,bottom:showVolume.value && showCurrent.value ? .24 : .09} }
-  const priceFormat = percent ? {type:'custom' as const, formatter:pct, minMove:0.001} : {type:'price' as const, precision:2,minMove:.01}
+  const priceFormat = percent ? {type:'custom' as const, formatter:pct, minMove:0.001} : {type:'custom' as const,formatter:priceText,minMove:1}
   const common = {priceLineVisible:false,lastValueVisible:false,priceFormat}
   chart=createChart(host.value,{
     width:host.value.clientWidth,height:host.value.clientHeight,
@@ -236,13 +226,12 @@ function rebuild(keepView=false){
   const historical={...common,priceScaleId:originalAxis?'left':'right'}
   const pane=dual.value ? 1 : 0
   // Draw alternatives first so neither the query nor the selected candles
-  // are obscured. Each line spans the match and its own historical follow-up.
+  // are obscured. Comparison lines start at the divider and have no past segment.
   if(showHistory.value){
     for(const sample of m.samples){
       if(sample.selected)continue
-      const curve=chart.addSeries(LineSeries,{...historical,color:sample.color+'99',lineWidth:1,crosshairMarkerVisible:false},pane)
+      const curve=chart.addSeries(LineSeries,{...historical,color:comparisonStroke,lineWidth:1,crosshairMarkerVisible:false},pane)
       curve.setData(sample.closes.map(p=>({time:utc(p.time),value:p.value})))
-      curves.set(sample.rank,curve)
     }
   }
   if(showCurrent.value){
@@ -336,7 +325,7 @@ function save(){
   const legend=showHistory.value&&props.history.length
     ? '历史 '+model.value.samples.length+' 段 · 金色 #'+selectedRank.value+' · '+date(props.history[0][0])+' 北京时间 · 右侧为历史后续'
     : '查询行情'
-  pen.fillText(legend+(live.value?' · 形成中 '+fmt(live.value.source[4])+' USDT':''),10,44,maxWidth)
+  pen.fillText(legend+(live.value?' · 形成中 '+priceText(live.value.source[4])+' USDT':''),10,44,maxWidth)
   if(divider.value>=0){
     pen.strokeStyle='#8597a9';pen.setLineDash([5,4]);pen.beginPath()
     pen.moveTo(divider.value,62);pen.lineTo(divider.value,output.height/scale-28);pen.stroke()
@@ -363,7 +352,14 @@ watch(()=>[props.query,props.context,stretch.value,props.history,props.future,pr
     const sameQuery=q===previous || (props.preview && q[0]?.[0]===previous[0]?.[0])
     rebuild(sameQuery && context===oldContext && scale===oldScale)
   },{flush:'post'})
-watch(()=>props.actual,updateActual,{deep:true,flush:'post'})
+watch(()=>props.actual,()=>{
+  updateActual()
+  // The last part of a long replay may be beyond the default 51 follow-up slots.
+  if(chart && props.replay && props.actual.length){
+    const pos=chart.timeScale().timeToCoordinate(utc(last(props.actual)[0]))
+    if(pos==null || pos>chart.timeScale().width()) showAll()
+  }
+},{deep:true,flush:'post'})
 watch(live,updateLive,{flush:'post'})
 onMounted(()=>{
   rebuild()
@@ -403,23 +399,11 @@ onBeforeUnmount(()=>{
         <button :aria-pressed="drawing" :disabled="!query.length||locked" :title="locked?'切回已收盘匹配后可框选':undefined" @click="toggleSelect"><MoveHorizontal :size="15"/>框选</button>
         <button title="放大" aria-label="放大" @click="zoom(.72)"><ZoomIn :size="16"/></button>
         <button title="缩小" aria-label="缩小" @click="zoom(1.35)"><ZoomOut :size="16"/></button>
-        <button title="还原视野" aria-label="还原视野" @click="reset"><RotateCcw :size="15"/></button>
+        <button title="显示完整匹配区间和历史后续" @click="showAll">看全</button>
+        <button title="还原视野 · 最近 120 根行情" aria-label="还原视野" @click="reset"><RotateCcw :size="15"/></button>
         <button title="保存图表" aria-label="保存图表" @click="save"><Camera :size="16"/></button>
         <button :title="expanded?'退出全屏':'全屏'" aria-label="全屏切换" @click="toggleSize"><component :is="expanded?Minimize2:Maximize2" :size="16"/></button>
       </div>
-    </div>
-    <div v-if="showHistory&&model.samples.length" class="pc-samples" role="group" aria-label="历史样本图例">
-      <span class="pc-count">{{model.samples.length}} 个历史样本</span>
-      <div class="pc-ranks">
-        <button v-for="s in model.samples" :key="s.rank" type="button" :data-rank="s.rank"
-          :class="s.selected?'pc-selected':'pc-curve'" :style="{'--sample':s.color}" :aria-pressed="s.selected"
-          :title="'历史 #'+s.rank+' · '+date(s.end)+' 北京时间'" :aria-label="'选择历史样本第 '+s.rank+' 名'"
-          @mouseenter="emphasize(s,true)" @mouseleave="emphasize(s,false)" @focus="emphasize(s,true)" @blur="emphasize(s,false)"
-          @click="choose(s)">
-          <i :class="{stick:s.selected&&overlayCandles}"></i>{{s.rank}}
-        </button>
-      </div>
-      <span class="pc-key">金色 #{{selectedRank}} {{overlayCandles?'蜡烛':'折线'}}<template v-if="model.samples.length>1"> · 其余 {{model.samples.length-1}} 条收盘价曲线</template></span>
     </div>
     <div v-if="drawing" class="pc-brush-info">
       <template v-if="brush">
@@ -438,15 +422,15 @@ onBeforeUnmount(()=>{
       <span v-if="hover">{{date(hover[0])}} 北京时间</span>
       <template v-if="hover">
         <span v-if="!showCurrent||!atMarket" class="pc-amber">历史原价</span>
-        <span v-for="(label,i) in ['开','高','低',live&&hover===live.source?'现':'收']" :key="label">{{label}} <b :class="hover[4]>=hover[1]?'up':'down'">{{fmt(hover[i+1])}}</b></span>
+        <span v-for="(label,i) in ['开','高','低',live&&hover===live.source?'现':'收']" :key="label">{{label}} <b :class="hover[4]>=hover[1]?'up':'down'">{{priceText(hover[i+1])}}</b></span>
         <span v-if="showVolume">量 <b>{{fmt(hover[5])}}</b></span>
       </template>
-      <span v-if="atHistorical&&showHistory&&showCurrent&&atMarket" class="pc-amber">历史 {{date(atHistorical.source[0])}} · {{fmt(atHistorical.source[4])}}</span>
+      <span v-if="atHistorical&&showHistory&&showCurrent&&atMarket" class="pc-amber">历史 {{date(atHistorical.source[0])}} · {{priceText(atHistorical.source[4])}}</span>
       <span v-if="atHistorical&&showHistory" class="pc-amber">映射 {{cash(atHistorical.candle[4])}}</span>
     </div>
     <div v-if="live&&!drawing" class="pc-live" :class="live.source[4]>=live.source[1]?'up':'down'">
       <strong>形成中</strong><span>{{date(live.time)}} 北京时间</span>
-      <span v-for="(label,i) in ['开','高','低','现价']" :key="label">{{label}} <b>{{fmt(live.source[i+1])}}</b></span>
+      <span v-for="(label,i) in ['开','高','低','现价']" :key="label">{{label}} <b>{{priceText(live.source[i+1])}}</b></span>
       <span v-if="showVolume">量 <b>{{fmt(live.source[5])}}</b></span>
     </div>
     <div class="pc-stage">
@@ -497,16 +481,6 @@ onBeforeUnmount(()=>{
 .pc .pc-layer[aria-pressed=true]{opacity:1}
 .pc-now,.pc-old{height:9px;width:9px;border-radius:2px;background:var(--p-up)}
 .pc-old{background:var(--p-gold)}
-.pc-samples,.pc-ranks{display:flex;align-items:center;flex-wrap:wrap}
-.pc-samples{padding-top:8px;gap:6px 12px;font-size:11px}
-.pc-ranks{gap:3px}
-.pc-samples button{gap:5px;padding:0 6px;min-height:26px;background:transparent;border-color:transparent}
-.pc-samples button.pc-selected[aria-pressed=true]{color:var(--p-gold);background:#312923;border-color:#775630}
-.pc-samples .pc-curve:hover,.pc-samples .pc-curve:focus-visible{color:var(--sample);border-color:var(--sample)}
-.pc-samples i{display:block;position:relative;width:12px;height:2px;background:var(--sample)}
-.pc-samples i.stick{width:6px;height:9px;margin-inline:3px}
-.pc-samples i.stick:before{content:'';position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--sample)}
-.pc-key{color:var(--p-muted)}
 .pc-readout,.pc-brush-info{min-height:40px;padding:7px 0;gap:3px 12px;color:var(--p-muted);font-size:11px;box-sizing:border-box}
 .pc-brush-info{color:#62d9c1}
 .pc-readout b{font-weight:500}
@@ -540,9 +514,6 @@ onBeforeUnmount(()=>{
 .pc-attribution a{color:#8091a5;text-decoration:none}
 @media(max-width:720px){
 .pc-row{gap:4px}.pc button,.pc select{padding-inline:6px;font-size:11px;min-height:32px}
-.pc-samples{gap:4px 9px}
-.pc-ranks{order:3;width:100%;display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}
-.pc-ranks button{border-color:var(--p-edge)}
 .pc-readout{min-height:54px;gap:2px 9px;font-size:10px}
 .pc-stage{height:320px}
 .pc-events{display:flex;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;padding-bottom:5px}
