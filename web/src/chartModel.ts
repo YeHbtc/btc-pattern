@@ -4,10 +4,21 @@ export type Mapping = 'ratio' | 'vol' | 'raw' | 'percent'
 export type Point = { time: number, candle: Bar, source: Bar, offset: number }
 export type Landmark = { name: string, time: number, sourceTime: number, offset: number, price: number, pct: number, high: boolean }
 export type Sample = {
-  rank:number, selected:boolean, end:number, color:string, closes:{time:number,value:number}[]
+  rank:number, selected:boolean, end:number, closes:{time:number,value:number}[]
 }
-const palette=['#69b9ff','#bd94ff','#84d97b','#ff99ca','#65dfeb','#e1d46a','#8397ff','#ffa088','#9edabf','#dc83ed']
-export function sampleColor(rank:number){return palette[(rank-1)%palette.length]}
+export const comparisonStroke='rgba(166,166,166,0.15)'
+
+// Logical endpoints are inclusive. Negative indices leave empty space on the
+// left without creating prices before listing or shortening the query.
+const marketSlots=120
+const followingSlots=Math.round(marketSlots*3/7)
+export function marketRange(end:number) {
+  return {from:end-marketSlots+1, to:end+followingSlots}
+}
+export function fullRange(prefix:number,end:number,final:number) {
+  const view=marketRange(end)
+  return {from:Math.min(view.from,prefix-2),to:Math.max(view.to,final+2)}
+}
 export interface Inputs {
   query: Bar[]
   context: Bar[]
@@ -131,14 +142,16 @@ export function project(input: Inputs, mapping: Mapping, stretch: boolean) {
     const endTime=last(history)[0]
     let active=matches.findIndex(r=>r.bars===history)
     if(active<0)active=matches.findIndex(r=>r.bars?.length && last(r.bars)[0]===endTime && r.bars[0][0]===history[0][0])
-    samples.push({rank:active<0?1:active+1,selected:true,end:endTime,color:'#f8b85a',closes:[]})
+    samples.push({rank:active<0?1:active+1,selected:true,end:endTime,closes:[]})
     for(let i=0;active>=0 && i<matches.length && samples.length<10;i++){
       const {bars,future:after}=matches[i]
       if(i===active || !bars?.length)continue
       const path=historyPath(query,interval,bars,after??[],mapping,stretch,qs)
       duration=Math.max(duration,path.duration)
-      samples.push({rank:i+1,selected:false,end:last(bars)[0],color:sampleColor(i+1),
-        closes:[...path.match,...path.next].map(p=>({time:p.time,value:p.candle[4]}))})
+      // Keep the same mapped close when a sample switches between candles
+      // and a comparison line. Only its follow-up extends beyond this point.
+      samples.push({rank:i+1,selected:false,end:last(bars)[0],
+        closes:[last(path.match),...path.next].map(p=>({time:p.time,value:p.candle[4]}))})
     }
     samples.sort((a,b)=>a.rank-b.rank)
   }

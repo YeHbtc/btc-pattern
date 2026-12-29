@@ -1,7 +1,7 @@
 // Node 22.6+ with: node --experimental-strip-types --test tests/chartModel.test.mjs
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {advance, endingWindow, last, project, projectLive, sampleColor} from '../src/chartModel.ts'
+import {advance, endingWindow, last, project, projectLive, comparisonStroke} from '../src/chartModel.ts'
 import {bjtDay, bjtHeatmap, dt, inputDate, utc} from '../src/api.ts'
 
 const hour = 3600000
@@ -170,22 +170,26 @@ function showing(matches,i){
   return {...opts,matches,history:matches[i].bars,future:matches[i].future}
 }
 
-test('ten ranked samples use one selected candle path and nine distinct close curves',()=>{
+test('ten ranked samples use one full candle path and nine neutral follow-up curves',()=>{
   const ranks=samples.map((_,i)=>i+1)
-  assert.equal(new Set(ranks.map(sampleColor)).size,10)
+  assert.equal(comparisonStroke,'rgba(166,166,166,0.15)')
   const state=showing(samples,1)
   const model=project({...state,history:structuredClone(state.history)},'ratio',false)
   assert.deepEqual(model.samples.map(s=>s.rank),ranks)
   assert.deepEqual(model.samples.filter(s=>s.selected).map(s=>s.rank),[2])
+  assert.equal(model.samples[1].selected,true)
   assert.equal(model.samples[1].closes.length,0)
+  assert.equal(model.match.length,query.length)
+  assert.equal(model.match[0].time,query[0][0])
   assert.equal(last(model.match).source[4],last(samples[1].bars)[4])
   assert.equal(model.samples.filter(s=>s.closes.length).length,9)
   for(const s of model.samples.filter(s=>!s.selected)){
     const row=samples[s.rank-1]
-    assert.equal(s.color,sampleColor(s.rank))
+    assert.equal(s.selected,false)
     assert.equal(s.end,last(row.bars)[0])
-    assert.equal(s.closes.length,query.length+row.future.length)
-    assert.deepEqual(s.closes[query.length-1],{time:model.end,value:100})
+    assert.equal(s.closes.length,1+row.future.length)
+    assert.deepEqual(s.closes[0],{time:model.end,value:100})
+    assert.ok(s.closes.slice(1).every(p=>p.time>model.end))
     assert.equal(last(s.closes).value,100*(last(row.future)[4]/last(row.bars)[4]))
     assert.equal(last(s.closes).time,last(model.grid))
   }
@@ -203,10 +207,35 @@ test('switching selected rank preserves mapped prices and the full elastic time 
       assert.deepEqual(switched.grid,first.grid)
       assert.deepEqual(switched.now,first.now)
       assert.equal(switched.samples[i].selected,true)
-      assert.deepEqual(first.samples[i].closes,[...switched.match,...switched.next].map(p=>({time:p.time,value:p.candle[4]})))
-      assert.deepEqual(switched.samples[0].closes,[...first.match,...first.next].map(p=>({time:p.time,value:p.candle[4]})))
+      assert.deepEqual(first.samples[i].closes,[last(switched.match),...switched.next].map(p=>({time:p.time,value:p.candle[4]})))
+      assert.deepEqual(switched.samples[0].closes,[last(first.match),...first.next].map(p=>({time:p.time,value:p.candle[4]})))
+      assert.equal(first.samples[i].closes[0].value,mode==='raw'?last(mixed[i].bars)[4]:mode==='percent'?0:100)
     }
   }
+})
+
+test('follow-up lines leave original bars, replay timestamps and selected statistics unchanged',()=>{
+  const input=showing(samples.slice(0,4),1)
+  const copy=structuredClone(input)
+  for(const mode of ['ratio','vol','percent','raw']){
+    const initial=project(input,mode,false)
+    for(const actual of [[],bars(start+3*hour,[130]),bars(start+3*hour,[130,90,100])]){
+      const replay=project({...input,actual},mode,false)
+      const selected=project({...input,actual,matches:[]},mode,false)
+      assert.deepEqual(replay.samples,initial.samples)
+      for(const k of ['levels','anchor','exponent','candles','now','grid','match','next']){
+        assert.deepEqual(replay[k],selected[k])
+      }
+    }
+  }
+  assert.deepEqual(input,copy)
+})
+
+test('a sample with no follow-up contributes only the anchor',()=>{
+  const rows=[samples[0],{...samples[1],future:[]}]
+  const model=project(showing(rows,0),'percent',false)
+  assert.deepEqual(model.samples[1].closes,[{time:model.end,value:0}])
+  assert.equal(last(model.grid),last(model.next).time)
 })
 
 test('partial rankings are not padded, replay and live ticks never affect other sample curves',()=>{

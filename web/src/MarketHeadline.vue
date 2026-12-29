@@ -2,7 +2,7 @@
 import {computed} from 'vue'
 import {Radio,RefreshCw} from 'lucide-vue-next'
 import {advance} from './chartModel'
-import {dt,fmt,pct,side,timeframe,countdown,openAt,type Bar,type Dict,type Feed} from './api'
+import {dt,fmt,priceText,pct,side,timeframe,countdown,openAt,type Bar,type Dict,type Feed} from './api'
 
 const props=defineProps<{
   feed:Feed, interval:string, last?:Bar, status?:Dict, realtime:boolean, preview:boolean,
@@ -18,7 +18,7 @@ const metrics=computed(()=>{
   const q=quote.value
   return q?[
     ['24h 涨跌',pct(q.change24!),side(q.change24!)],
-    ['24h 最高',fmt(q.high24!)],['24h 最低',fmt(q.low24!)],['24h 成交量 · BTC',fmt(q.volume24!,1)]
+    ['24h 最高',priceText(q.high24)],['24h 最低',priceText(q.low24)],['24h 成交量 · BTC',fmt(q.volume24!,1)]
   ]:[]
 })
 </script>
@@ -28,11 +28,11 @@ const metrics=computed(()=>{
    <span class="bitcoin">₿</span>
    <div><h1>BTC<span>/</span>USDT <small>现货</small></h1><span class="muted">Binance · 北京时间</span></div>
    <div class="quote" v-if="quote">
-    <strong>{{fmt(quote.price)}}</strong>
+    <strong>{{priceText(quote.price)}}</strong>
     <span :class="{amber:age>5}">最新成交 · {{age}} 秒前</span>
    </div>
    <div v-else-if="last" class="quote">
-    <strong>{{fmt(last[4])}}</strong>
+    <strong>{{priceText(last[4])}}</strong>
     <span>{{preview?'分钟快照':timeframe[interval]+' 查询收盘'}} · {{realtime?'实时暂缺':'USDT'}}</span>
    </div>
   </div>
