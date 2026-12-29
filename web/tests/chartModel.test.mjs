@@ -1,7 +1,8 @@
 // Node 22.6+ with: node --experimental-strip-types --test tests/chartModel.test.mjs
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {advance, last, project} from '../src/chartModel.ts'
+import {advance, endingWindow, last, project} from '../src/chartModel.ts'
+import {bjtDay, bjtHeatmap, dt, inputDate, utc} from '../src/api.ts'
 
 const hour = 3600000
 const start = Date.UTC(2024, 1, 1)
@@ -57,4 +58,40 @@ test('monthly timestamps roll over by calendar month',()=>{
 test('empty or missing history remains safe for selecting new ranges',()=>{
   assert.deepEqual(project({...opts,history:[],future:[]},'ratio',false).levels,[])
   assert.deepEqual(project({...opts,query:[]},'raw',false).match,[])
+})
+
+test('Beijing wall times round trip without moving exchange bar boundaries',()=>{
+  const midnight=Date.UTC(2024,11,31,16)
+  assert.equal(dt(midnight-1),'2024-12-31 23:59')
+  assert.equal(dt(midnight,false),'2025-01-01')
+  assert.equal(inputDate(midnight),'2025-01-01T00:00')
+  assert.equal(bjtDay('2025-01-01',false),midnight)
+  assert.equal(bjtDay('2024-12-31',true),midnight-1)
+  assert.equal(utc(inputDate(midnight)),midnight)
+  assert.equal(utc(''),undefined)
+  assert.equal(dt(null),'—')
+  assert.equal(inputDate(undefined),'')
+  const first=Date.UTC(2024,11,1)
+  const next=advance(first,'1M',1)
+  assert.equal(dt(next),'2025-01-01 08:00')
+  assert.equal(utc(inputDate(next)),Date.UTC(2025,0,1))
+  assert.equal(dt(Date.UTC(2017,7,17,4)),'2017-08-17 12:00')
+})
+
+test('saved match month buckets follow Beijing time and preserve ranked order',()=>{
+  const t=Date.UTC(2024,11,31,16)
+  const ranked=[{start:t-hour,end:t},{start:t-2*hour,end:t-hour},{start:t,end:t+hour}]
+  const map=bjtHeatmap(ranked)
+  assert.deepEqual(map.map(m=>[m.year,m.month,m.count,m.best_end]),[[2024,12,1,t-hour],[2025,1,2,t]])
+})
+
+test('fixed brush matches up to the right edge without crossing gaps or shortening',()=>{
+  const series=bars(start,Array.from({length:200},(_,i)=>100+i))
+  const window=endingWindow(series,181,168,'1h')
+  assert.deepEqual(window,{start:series[14][0],end:series[181][0],length:168})
+  assert.equal(endingWindow(series,166,168,'1h'),null)
+  assert.equal(endingWindow(series,200,168,'1h'),null)
+  assert.equal(endingWindow(series.toSpliced(118,1),181,168,'1h'),null)
+  const months=Array.from({length:6},(_,i)=>[advance(start,'1M',i)])
+  assert.deepEqual(endingWindow(months,5,6,'1M'),{start,end:months[5][0],length:6})
 })

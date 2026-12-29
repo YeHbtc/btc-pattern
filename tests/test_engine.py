@@ -150,6 +150,25 @@ def test_calendar_boundaries_and_small_samples():
         e.match(x,x,opts)
 
 
+def test_beijing_filter_and_month_year_rollover():
+    # 2021-01-01 00:00 in Beijing is still December in the exchange calendar.
+    midnight = START-8*H
+    a=sample()
+    a[:,[0,9]] -= 48*H
+    opts={**DEFAULT,'filters':{'from':midnight-23*H, 'to':midnight}}
+    result=e.match(a,a,opts)
+    assert [m['end'] for m in result['matches']]==[midnight]
+    assert [(r['year'],r['month']) for r in result['heatmap']]==[(2021,1)]
+    assert e.beijing_time(midnight-1).year==2020
+    # UTC monthly close calculation must not follow the display timezone.
+    assert e._close_exclusive(np.asarray(START),'1M')==START+31*24*H
+    a=sample(700)
+    a[:,[0,9]] -= (8+len(a)-DEFAULT['horizon']-1)*H
+    report=validate(a,a,{**DEFAULT,'samples':5})
+    assert report['last']==midnight
+    assert [(r['year'],r['n']) for r in report['years']]==[(2020,4),(2021,1)]
+
+
 def test_calibration_is_prior_only():
     a=sample()
     earlier=[dict(query_end=t,score=0) for t in a[:120:24,0]]

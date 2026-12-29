@@ -1,14 +1,29 @@
+<script lang="ts">
+import type { Mapping } from './chartModel'
+
+// Match results remount the chart. Keep display choices for this tab only.
+function chartDefaults() {
+  return {
+    mapping:'ratio' as Mapping, showCurrent:true, showHistory:true, showVolume:true,
+    overlayCandles:true, split:false, log:false, stretch:false,
+  }
+}
+const chartViews=new Map<string,ReturnType<typeof chartDefaults>>()
+</script>
+
 <script setup lang="ts">
-import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRefs, watch } from 'vue'
 import {
   createChart, CandlestickSeries, ColorType, CrosshairMode, HistogramSeries, LineSeries, LineStyle,
   PriceScaleMode, createSeriesMarkers, type Time, type IChartApi, type ISeriesApi, type UTCTimestamp,
 } from 'lightweight-charts'
 import { Camera, ChevronLeft, Maximize2, Minimize2, MoveHorizontal, RotateCcw, ZoomIn, ZoomOut, Check, X } from 'lucide-vue-next'
-import { last, project, type Bar, type Mapping, type Point, type Landmark } from './chartModel'
+import { last, project, endingWindow, type Bar, type Point, type Landmark } from './chartModel'
+import { dt as date } from './api'
 
 const props = withDefaults(defineProps<{
   query: Bar[], history?: Bar[], future?: Bar[], actual?: Bar[], context?: Bar[], interval: string, replay?: boolean
+  fixedLength?:number, stateKey?:string
 }>(), { history:()=>[], future:()=>[], actual:()=>[], context:()=>[], replay:false })
 const emit = defineEmits<{
   select:[range:{start:number,end:number,length:number}],
@@ -19,16 +34,19 @@ const canLoad = !!getCurrentInstance()?.vnode.props?.onLoadEarlier
 const canFocus = !!getCurrentInstance()?.vnode.props?.onFocusRange
 
 const utc = (ms:number) => (ms/1000) as UTCTimestamp
-const date = (t:number) => Number.isFinite(t) ? new Date(t).toISOString().slice(0,16).replace('T',' ') : '—'
 const fmt = (v:number) => Number.isFinite(v) ? v.toLocaleString('en-US',{ maximumFractionDigits:2, minimumFractionDigits:2 }) : '—'
 const pct = (v:number) => (v>0?'+':'')+v.toFixed(2)+'%'
 const cash = (v:number) => mapping.value === 'percent' ? pct(v) : fmt(v)
 const candle = (p:Point) => ({ time:utc(p.time),open:p.candle[1],high:p.candle[2],low:p.candle[3],close:p.candle[4] })
 const line = (p:Point) => ({time:utc(p.time),value:p.candle[4]})
 const host = ref<HTMLDivElement>()
-const mapping = ref<Mapping>('ratio')
-const showCurrent = ref(true), showHistory = ref(true), showVolume = ref(true)
-const overlayCandles = ref(false), split = ref(false), log = ref(false), stretch = ref(false)
+const viewKey=computed(()=>props.stateKey??props.interval+':analyze')
+const view=reactive({...chartDefaults(),...chartViews.get(viewKey.value)})
+const {mapping,showCurrent,showHistory,showVolume,overlayCandles,split,log,stretch}=toRefs(view)
+watch(viewKey,(next,previous)=>{
+  chartViews.set(previous,{...view})
+  Object.assign(view,chartViews.get(next)??chartDefaults())
+})
 const expanded = ref(false), drawing = ref(false), cursor = ref<number>(), pointed = ref<Landmark>()
 const divider = ref(-1), marker = ref(-1), leftEdge=ref(0), rightEdge=ref(0)
 const startIx = ref(-1), endIx = ref(-1), spanStart = ref(0), spanEnd = ref(0)
@@ -50,7 +68,10 @@ const brush = computed(()=>{
   return {start:candles[lo][0],end:candles[hi][0],length:hi-lo+1,change:100*(candles[hi][4]/candles[lo][4]-1),
     from:lo-prefix+1,to:hi-prefix+1}
 })
-const valid = computed(()=>!!brush.value && brush.value.length>=12 && brush.value.length<=1000)
+const lookback=computed(()=>props.fixedLength??props.query.length)
+const windowAtEnd=computed(()=>brush.value
+  ? endingWindow(model.value.candles,Math.max(startIx.value,endIx.value),lookback.value,props.interval)
+  : null)
 const validFocus = computed(()=>!!brush.value && brush.value.from>=1 && brush.value.to<=props.query.length && brush.value.length<props.query.length)
 
 let chart:IChartApi|undefined
@@ -138,11 +159,14 @@ function rebuild(keepView=false){
     grid:{vertLines:{color:'#192633'},horzLines:{color:'#202f3c'}},
     crosshair:{mode:CrosshairMode.Normal,vertLine:{color:'#687e94',labelBackgroundColor:'#314253'},
       horzLine:{color:'#687e94',labelBackgroundColor:'#314253'}},
-    localization:{locale:'zh-CN',timeFormatter:(t:Time)=>date(Number(t)*1000)+' UTC'},
+    localization:{locale:'zh-CN',timeFormatter:(t:Time)=>date(Number(t)*1000)+' 北京时间'},
     rightPriceScale:scales,leftPriceScale:{...scales,visible:originalAxis,textColor:gold},
     timeScale:{timeVisible:true,secondsVisible:false,borderColor:'#23313e',minBarSpacing:.1,
       shiftVisibleRangeOnNewBar:false,lockVisibleTimeRangeOnResize:true,
-      tickMarkFormatter:(t:Time)=>{const dt=date(Number(t)*1000);return /[mh]$/.test(props.interval) && dt.slice(-5)!=='00:00'?dt.slice(-5):dt.slice(2,10)}},
+      tickMarkFormatter:(t:Time)=>{
+        const dt=date(Number(t)*1000)
+        return /[mh]$/.test(props.interval)?dt.slice(8,10)+'日 '+dt.slice(11,16):dt.slice(2,10)
+      }},
   })
   // Whitespace keeps historical-only, hidden layers and replay frames on the same timeline.
   grid=chart.addSeries(LineSeries,{...common,visible:false})
@@ -208,9 +232,9 @@ function drag(e:PointerEvent){
   if(e.pointerId===activePointer){endIx.value=index(e);locate()}
 }
 function confirm(){
-  const cut=brush.value
-  if(!cut || !valid.value) return
-  emit('select',{start:cut.start,end:cut.end,length:cut.length})
+  const cut=windowAtEnd.value
+  if(!cut) return
+  emit('select',cut)
   cancelSelect()
 }
 function focusSelection(){
@@ -230,9 +254,10 @@ function save(){
   pen.drawImage(snap,0,62*scale)
   pen.scale(scale,scale)
   pen.fillStyle='#e6edf4';pen.font='bold 14px sans-serif'
-  pen.fillText('BTCUSDT · '+props.interval+'   '+date(model.value.end)+' UTC',10,22)
+  const maxWidth=output.width/scale-20
+  pen.fillText('BTCUSDT · '+props.interval+'   '+date(model.value.end)+' 北京时间',10,22,maxWidth)
   pen.font='12px sans-serif';pen.fillStyle=gold
-  pen.fillText(showHistory.value&&props.history.length?'历史对照  '+date(props.history[0][0])+' UTC · 右侧为历史后续':'查询行情',10,44)
+  pen.fillText(showHistory.value&&props.history.length?'历史对照  '+date(props.history[0][0])+' 北京时间 · 右侧为历史后续':'查询行情',10,44,maxWidth)
   if(divider.value>=0){
     pen.strokeStyle='#8597a9';pen.setLineDash([5,4]);pen.beginPath()
     pen.moveTo(divider.value,62);pen.lineTo(divider.value,output.height/scale-28);pen.stroke()
@@ -264,6 +289,7 @@ onMounted(()=>{
   document.addEventListener('keydown',key)
 })
 onBeforeUnmount(()=>{
+  chartViews.set(viewKey.value,{...view})
   if(expanded.value) toggleSize()
   ro?.disconnect();chart?.remove();cancelAnimationFrame(request)
   document.removeEventListener('keydown',key)
@@ -298,15 +324,16 @@ onBeforeUnmount(()=>{
     <div v-if="drawing" class="pc-brush-info">
       <template v-if="brush">
         <span>{{date(brush.start)}} 至 {{date(brush.end)}} · {{brush.length}} 根 · {{pct(brush.change)}}</span>
-        <span v-if="!valid">独立匹配须选 12 至 1000 根</span>
-        <button :disabled="!valid" @click="confirm" title="仅搜索这段走势"><Check :size="15"/>匹配选区</button>
+        <span v-if="windowAtEnd">匹配范围 {{date(windowAtEnd.start)}} 至 {{date(windowAtEnd.end)}} 北京时间</span>
+        <span v-else>截至选区右端，图上不足连续 {{lookback}} 根，可加载更早行情或调整终点</span>
+        <button :disabled="!windowAtEnd" @click="confirm" title="以选区右端为截止开盘时间"><Check :size="15"/>匹配前 {{lookback}} 根</button>
         <button v-if="canFocus" :disabled="!validFocus" @click="focusSelection" title="保留当前查询长度，提高选中片段的权重">重点匹配</button>
       </template>
-      <span v-else>在图上拖动框选 K 线<span v-if="canFocus">，可单独检索选区，或在原查询范围内标记重点片段</span></span>
+      <span v-else>点选或拖动，以选区右端为终点匹配 {{lookback}} 根（含终点）<span v-if="canFocus">，也可在原查询范围内框选重点片段</span></span>
       <button @click="cancelSelect"><X :size="15"/>取消</button>
     </div>
     <div v-else class="pc-readout">
-      <span v-if="hover">{{date(hover[0])}} UTC</span>
+      <span v-if="hover">{{date(hover[0])}} 北京时间</span>
       <template v-if="hover">
         <span v-if="!showCurrent||!atMarket" class="pc-amber">历史原价</span>
         <span v-for="(label,i) in ['开','高','低','收']" :key="label">{{label}} <b :class="hover[4]>=hover[1]?'up':'down'">{{fmt(hover[i+1])}}</b></span>
@@ -330,18 +357,18 @@ onBeforeUnmount(()=>{
     <div class="pc-foot" v-if="hasMatch&&showHistory">
       <div class="pc-events" v-if="model.levels.length">
         <span>历史后续</span>
-        <button v-for="p in model.levels" :key="p.name" :title="date(p.sourceTime)+' UTC · 第 '+p.offset+' 根 · '+pct(p.pct)" :aria-pressed="pointed?.name===p.name" @click="reveal(p)">
+        <button v-for="p in model.levels" :key="p.name" :title="date(p.sourceTime)+' 北京时间 · 第 '+p.offset+' 根 · '+pct(p.pct)" :aria-pressed="pointed?.name===p.name" @click="reveal(p)">
           {{p.name}} <strong>{{cash(p.price)}}</strong> <small>+{{p.offset}}根</small>
         </button>
       </div>
       <div class="pc-caption">
-        <span v-if="pointed"><b>{{pointed.name}}</b> {{date(pointed.sourceTime)}} UTC · 历史实际 {{pct(pointed.pct)}}</span>
+        <span v-if="pointed"><b>{{pointed.name}}</b> {{date(pointed.sourceTime)}} 北京时间 · 历史实际 {{pct(pointed.pct)}}</span>
         <span v-if="mapping==='vol'">对数波幅 × {{model.exponent.toFixed(2)}}，统计保留原值</span>
         <span v-if="mapping==='raw'&&!dual&&showCurrent">左轴为历史原价，右轴为查询价格</span>
         <span v-if="elastic">历史 {{history.length}} 根对齐查询 {{query.length}} 根，压缩时合并蜡烛</span>
         <span v-if="replay&&actual.length">已揭晓 {{actual.length}} 根</span>
         <span v-if="imageWarning">{{imageWarning}}</span>
-        <span>金色为历史走势，虚线右侧不代表预测。时间均为 UTC。</span>
+        <span>金色为历史走势，虚线右侧不代表预测。时间均为北京时间。</span>
       </div>
     </div>
     <div class="pc-attribution"><a href="https://www.tradingview.com/" rel="noopener noreferrer" target="_blank">TradingView Lightweight Charts™ © 2026 TradingView, Inc.</a></div>

@@ -12,7 +12,10 @@ import scanner
 import server
 
 API = '/api/v2'
+# Exercise old custom lookbacks separately from the six scanner defaults.
 PERIODS = {'1M': 6, '1w': 8, '1d': 30, '4h': 48, '1h': 168, '15m': 48}
+FIXED = {'1M': (12,5), '1w': (24,10), '1d': (90,39),
+         '4h': (180,72), '1h': (336,72), '15m': (288,72)}
 
 
 def client_loop():
@@ -66,7 +69,8 @@ def test_status_and_scanner(client):
     s = client.get(API+'/data-status')
     assert s.status_code == 200 and s.headers['cache-control']=='no-store'
     payload = s.json()
-    assert set(payload['windows']) == set(PERIODS)
+    assert payload['windows'] == {iv:[n] for iv,(n,h) in FIXED.items()}
+    assert 'health' in payload
     assert {r['market'] for r in payload['rows']} == {'spot'}
     assert set(PERIODS) <= {r['interval'] for r in payload['rows'] if r['count']}
     for _ in range(300):
@@ -75,14 +79,54 @@ def test_status_and_scanner(client):
             break
         sleep(.05)
     assert board['rows'] and not board['error']
+    assert len({r['interval'] for r in board['rows']}) == len(board['rows'])
     for row in board['rows']:
         assert row['market']=='spot' and row['interval'] in PERIODS
+        assert (row['length'],row['horizon']) == FIXED[row['interval']]
         assert row['rare'] == (row['count']<10)
         assert row['end']<row['query_end']
         assert row['interval'] in row['consensus']['intervals']
         assert row['consensus']['start'] <= row['consensus']['end']
     # A cached board can be reopened without starting new scans.
     assert scanner.Scanner().results('spot')['rows']
+
+
+@pytest.mark.parametrize('interval', FIXED)
+def test_interval_defaults(interval):
+    n, h = FIXED[interval]
+    opts = server.Search(interval=interval)
+    assert (opts.length,opts.horizon) == (n,h)
+    assert scanner.horizon(n) == h
+    assert server.Search(interval=interval,horizon=2).length == n
+    assert server.Search(interval=interval,length=24).horizon == 10
+    assert server.Search(interval=interval,length=24,horizon=2).horizon == 2
+
+
+def test_scan_queue_omits_legacy_and_outdated_cache(tmp_path):
+    board = scanner.Scanner(tmp_path/'scanner.sqlite3')
+    with board.db() as db:
+        for key in ('price-1:spot:1h:336', scanner.scan_key('spot','1h',168)):
+            db.execute('INSERT INTO board VALUES(?,?,?,?)', (key,'old','{}',1))
+    assert board.results('spot')['updated'] is None
+    entries = [dict(market='spot',interval=iv,count=1000,last_time=1000,gaps=0,updated_at=2)
+               for iv in FIXED]
+    board.schedule(entries)
+    assert [(iv,n) for _,_,_,iv,n in board.todo] == [(iv,n) for iv,(n,h) in FIXED.items()]
+    with board.db() as db:
+        for key,stamp,*_ in board.todo:
+            db.execute('INSERT INTO board VALUES(?,?,?,?)', (key,stamp,'null',2))
+    board.schedule(entries)
+    assert not board.todo and board.results('spot')['updated'] == 2
+    board.schedule([{**entries[0], 'last_time':2000}])
+    assert len(board.todo)==1 and board.results('spot')['updated'] is None
+
+
+def test_http_defaults_and_legacy_length(client):
+    r=resolve(client,client.post(API+'/matches',json={'interval':'1h'}))
+    assert len(r['query'])==336 and len(r['matches'][0]['future'])==72
+    v=resolve(client,client.get(API+'/validation?interval=1d'))
+    assert (v['options']['length'],v['options']['horizon'])==FIXED['1d']
+    assert client.get(API+'/validation?interval=1d&length=6').status_code==422
 
 
 @pytest.mark.parametrize('interval', PERIODS)

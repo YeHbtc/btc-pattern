@@ -7,13 +7,15 @@ from time import monotonic, sleep
 from urllib.request import Request, urlopen
 
 
-PERIODS = {"1M": 6, "1w": 8, "1d": 30, "4h": 48, "1h": 168, "15m": 48}
+PERIODS = {"1M": 12, "1w": 24, "1d": 90, "4h": 180, "1h": 336, "15m": 288}
+HORIZONS = {"1M": 5, "1w": 10, "1d": 39, "4h": 72, "1h": 72, "15m": 72}
 
 
 def check(rows, revision):
     if rows.get("revision") != revision:
         raise ValueError("API 发布版本不匹配")
-    if (rows.get("symbol") != "BTCUSDT" or set(rows["windows"]) != set(PERIODS)
+    if (rows.get("symbol") != "BTCUSDT" or "health" not in rows
+            or rows.get("windows") != {iv: [n] for iv, n in PERIODS.items()}
             or any(r["market"] != "spot" for r in rows["rows"])):
         raise ValueError("服务未限制为 BTCUSDT 现货六周期")
     ready = {r["interval"] for r in rows["rows"] if r["count"]}
@@ -33,28 +35,34 @@ def verify(base, revision):
     for iv, length in PERIODS.items():
         bars = api(f"klines?interval={iv}&limit={length}")["bars"]
         # Pin the query cutoff in case another candle closes during the test.
-        result = api("matches", {"interval": iv, "length": length, "horizon": 3,
-                                 "end": int(bars[-1][0])})
+        if len(bars) != length:
+            raise ValueError(f"{iv} 不足 {length} 根已收盘 K 线")
+        result = api("matches", {"interval": iv, "end": int(bars[-1][0])})
         deadline = monotonic() + 120
         while result.get("pending") and monotonic() < deadline:
             sleep(0.5)
             result = api("matches/" + result["id"])
         if (result.get("pending") or result["options"]["market"] != "spot"
-                or result["options"]["interval"] != iv or len(bars) != length
+                or result["options"]["interval"] != iv
+                or result["options"]["length"] != length
+                or result["options"]["horizon"] != HORIZONS[iv]
                 or [r[0] for r in result["query"]] != [r[0] for r in bars]
                 or not result["matches"]
-                or any(m["future"][-1][0] >= bars[0][0] for m in result["matches"])):
+                or any(len(m["future"]) != HORIZONS[iv] or m["future"][-1][0] >= bars[0][0]
+                       for m in result["matches"])):
             raise ValueError(f"{iv} K 线与历史匹配校验失败")
         print(iv, "末根开盘时间 (ms)", int(bars[-1][0]), "匹配数", len(result["matches"]))
     deadline = monotonic() + 180
     while True:
         board = api("scanner")
         rows = board["rows"]
-        if {r["interval"] for r in rows} == set(PERIODS) or monotonic() >= deadline:
+        if (not board["pending"] and {r["interval"] for r in rows} == set(PERIODS)) or monotonic() >= deadline:
             break
         sleep(2)
-    if (board["error"] or {r["interval"] for r in rows} != set(PERIODS)
-            or any(r["market"] != "spot" for r in rows)):
+    if (board["error"] or board["pending"] or len(rows) != len(PERIODS)
+            or {r["interval"] for r in rows} != set(PERIODS)
+            or any(r["market"] != "spot" or r["length"] != PERIODS[r["interval"]]
+                   or r["horizon"] != HORIZONS[r["interval"]] for r in rows)):
         raise ValueError("自动扫描未覆盖现货六周期")
     print("自动扫描已覆盖全部六个周期")
 

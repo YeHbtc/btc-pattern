@@ -59,7 +59,7 @@ else
   [[ -s "$snapshot" ]] || fail '缺少独立行情快照，请设置 BTC_SNAPSHOT 或按 DATA.md 生成'
   cp "$snapshot" "$release/snapshot.npz"
   cp requirements.txt data.py ingest.py engine.py validation.py scanner.py server.py snapshot.py "$release/"
-  cp scripts/verify.py "$release/scripts/"
+  cp scripts/verify.py scripts/audit_history.py "$release/scripts/"
   cp -R deploy "$release/"
   if [[ ! -e .git && -s web/dist/index.html && ${REBUILD_WEB:-0} != 1 ]]; then
     cp -R web/dist "$release/web/"
@@ -122,7 +122,7 @@ if ! activate "$release"; then
   fail '启动失败，请检查 journalctl --user -u btc-v2.service。V1 未变更。'
 fi
 if [[ -n "$old" ]]; then ln -sfnT "$old" "$base/previous"; fi
-if [[ ${BTC_BACKFILL:-1} == 1 ]]; then
+if [[ ${1:-install} != rollback && ${BTC_BACKFILL:-1} == 1 ]]; then
   systemctl --user enable --now btc-v2-backfill.timer
 else
   systemctl --user disable --now btc-v2-backfill.timer
