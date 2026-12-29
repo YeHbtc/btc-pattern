@@ -1,6 +1,7 @@
 """Headless loopback UI matrix. BTC_CASES accepts comma-separated, case-sensitive
 globs, e.g. desktop:1M:price,mobile:15m:*. CHROME_PATH overrides the browser.
 Set BTC_POSTS_PER_MINUTE=0 only when the local fixture disables rate limiting.
+BTC_REGRESSION=1 runs the state, refresh and replay checks instead of the matrix.
 """
 from playwright.sync_api import sync_playwright, expect
 from datetime import datetime,timezone,timedelta
@@ -169,6 +170,161 @@ def run(b,size,cases,posts):
         raise
     finally:p.close()
 
+def regression(b):
+    p=b.new_page(viewport={'width':1500,'height':1050},locale='zh-CN',timezone_id='America/Los_Angeles')
+    p.set_default_timeout(20000)
+    errors=[]; posts=[]
+    p.on('pageerror',lambda e:errors.append(str(e)))
+    def capture(r):
+        if r.method=='POST' and r.url.endswith('/api/v2/matches'):posts.append(r.post_data_json)
+    p.on('request',capture)
+    # Use two real snapshots from the local fixture. Stage the earlier 15m
+    # snapshot as "latest", then release the last closed bar during a poll.
+    status=p.request.get(URL+'api/v2/data-status',fail_on_status_code=True).json()
+    row=next(r for r in status['rows'] if r['interval']=='15m')
+    latest=row['last_time']
+    row['last_time']-=900000
+    endpoint=URL+'api/v2/matches'
+    response=p.request.post(endpoint,data={'interval':'15m','end':row['last_time']},fail_on_status_code=True)
+    deadline=time.monotonic()+120
+    while response.status==202:
+        assert time.monotonic()<deadline,'15m fixture timeout'
+        p.wait_for_timeout(200)
+        response=p.request.get(endpoint+'/'+response.json()['id'],fail_on_status_code=True)
+    staged=response.json()
+    assert staged['asof']==row['last_time'] and len(staged['matches'])>1
+    staged['options'].pop('end')
+    p.route('**/api/v2/data-status',lambda route:route.fulfill(json=status))
+    def stage(route):
+        if row['last_time']<latest and route.request.post_data_json['interval']=='15m':
+            route.fulfill(json=staged)
+        else:route.continue_()
+    p.route('**/api/v2/matches',stage)
+    # Drive the app's real poll callback deterministically and inject a fresh
+    # trade even when the offline fixture has no SSE producer.
+    p.add_init_script("""{
+        const original=window.setInterval.bind(window);
+        window.setInterval=(fn,ms,...args)=>{
+          if(ms===20000){window.testPoll=fn;return 0}
+          return original(fn,ms,...args)
+        };
+        window.EventSource=class {
+          constructor(){window.testTrade=()=>this.onmessage({data:JSON.stringify({
+            quote:{time:Date.now(),price:9876543.21}
+          })})}
+          close(){}
+        }
+    }""")
+    submit=p.locator('form .primary')
+    mode=p.locator('form select').first
+    count=p.locator('form .fields select').first
+    start=p.locator('form input[type=date]').first
+    candles=p.locator('.pc-tools button[title*="历史蜡烛"]')
+    split=p.get_by_role('button',name='双图',exact=True)
+    picked=p.locator('.matchtable .picked td').first
+    def switch(iv):p.locator('.hlevels button').nth(list(INTERVALS).index(iv)).click()
+    def match(action,iv,engine='price'):
+        with p.expect_response(lambda r:'/api/v2/matches' in r.url and r.status==200,timeout=120000) as event:
+            action()
+        result=event.value.json()
+        assert result['options']['interval']==iv and result['engine']==engine
+        assert len(result['query'])==LENGTHS[iv] and result['matches']
+        expect(p.locator('.graph h2 .label')).to_have_text(MODES[engine])
+        expect(p.locator('.graph .dates span').filter(has_text='查询').first).to_contain_text(dt(result['asof']))
+        expect(submit).to_be_enabled(timeout=120000)
+        expect(picked).to_have_text('01')
+        return result
+    def chart(overlay,dual):
+        expect(candles).to_have_attribute('aria-pressed',str(overlay).lower())
+        expect(split).to_have_attribute('aria-pressed',str(dual).lower())
+        expect(p.locator('.pc.dual')).to_have_count(int(dual))
+        expect(p.locator('.pc-host canvas:visible').first).to_be_visible()
+    def second():
+        p.locator('.matchtable tbody tr').nth(1).click()
+        expect(picked).to_have_text('02')
+        expect(p.locator('.graph .dates')).to_contain_text('已暂停跟随')
+    def poll():p.evaluate('() => window.testPoll()')
+    phase='interval state'
+    try:
+        p.goto(URL,wait_until='domcontentloaded')
+        expect(p.locator('.graph .pc-line').first).to_be_visible(timeout=120000)
+        switch('1h')
+        expect(submit).to_be_enabled(timeout=120000)
+        mode.select_option('candle')
+        p.get_by_role('button',name='筛选',exact=True).click()
+        count.select_option('5');start.fill('2018-01-01')
+        saved=match(submit.click,'1h','candle')
+        assert posts[-1]['filters']['from']==int(datetime(2018,1,1,tzinfo=BEIJING).timestamp()*1000)
+        assert posts[-1]['count']==5 and 2<=len(saved['matches'])<=5
+        second();chart(True,False)
+        candles.click();split.click();chart(False,True)
+        for iv in INTERVALS:
+            if iv=='1h':continue
+            match(lambda:switch(iv),iv)
+            expect(mode).to_have_value('price')
+            expect(start).to_have_count(0)
+            chart(True,False)
+        phase='poll and paused candidate'
+        second()
+        n=len(posts)
+        row['last_time']=latest
+        poll()
+        expect(p.locator('.health b')).to_contain_text(dt(latest))
+        expect(p.locator('.dates .amber')).to_contain_text(dt(staged['matches'][1]['end']))
+        expect(picked).to_have_text('02')
+        expect(submit).to_be_enabled()
+        assert len(posts)==n,'poll replaced a paused candidate'
+        p.locator('.matchtable tbody tr').first.click()
+        mode.select_option('volume')  # Leave this draft unsubmitted.
+        current=match(poll,'15m')
+        assert current['asof']==latest and len(posts)==n+1 and posts[-1]['mode']=='price'
+        expect(mode).to_have_value('volume')
+        log('POLL PASS (staged close)',dt(staged['asof']),'->',dt(latest),'paused #2 preserved')
+        phase='restore interval'
+        n=len(posts)
+        switch('1h')
+        expect(picked).to_have_text('02')
+        expect(p.locator('.dates .amber')).to_contain_text(dt(saved['matches'][1]['end']))
+        expect(mode).to_have_value('candle')
+        expect(count).to_have_value('5');expect(start).to_have_value('2018-01-01')
+        chart(False,True)
+        assert len(posts)==n,'cached workspace unexpectedly reloaded'
+        split.click();candles.click();chart(True,False)
+        p.evaluate('() => window.testTrade()')
+        expect(p.locator('.quote')).to_contain_text('最新成交')
+        log('WORKSPACE PASS six intervals, filters, #2, overlay and split')
+        phase='replay'
+        replay=match(lambda:p.locator('nav button').nth(2).click(),'1h')
+        asof=replay['asof']
+        assert replay['options']['end']==asof==saved['asof']-72*3600000
+        assert all(m['future'][-1][0]<replay['query'][0][0] for m in replay['matches'])
+        expect(p.locator('form input[type=datetime-local]')).to_have_value(dt(asof).replace(' ','T'))
+        chart(True,False)
+        def revealed(i):
+            p.mouse.move(2,2)
+            expect(p.locator('.transport span')).to_have_text(f'{i} / 72 根')
+            expect(p.locator('.pc-readout')).to_contain_text(dt(asof+i*3600000)+' 北京时间')
+            if i:expect(p.locator('.pc-caption')).to_contain_text(f'已揭晓 {i} 根')
+            p.evaluate('() => window.testTrade()')
+            expect(p.locator('.quote')).to_contain_text('查询收盘')
+            expect(p.locator('.quote strong')).to_have_text(f"{replay['query'][-1][4]:,.2f}")
+        step=p.get_by_role('button',name='下一根',exact=True)
+        revealed(0);step.click();revealed(1)
+        p.get_by_role('button',name='收藏',exact=True).click()
+        expect(p.locator('.shelf b')).to_have_text('1')
+        step.click();revealed(2)
+        p.locator('.shelf').click();p.locator('.openmark').click()
+        expect(p.locator('.graph .dates')).to_contain_text('收藏快照')
+        revealed(1);step.click();revealed(2)
+        p.locator('.graph').screenshot(path=OUTPUT/'regression-replay.png',animations='disabled')
+        assert not errors,errors
+        log('REGRESSION PASS Beijing replay',dt(asof),'0 -> 1 -> 2 -> saved 1 -> 2; injected trade hidden')
+    except:
+        log('REGRESSION FAIL',phase,errors,p.locator('[role=alert]').all_text_contents(),p.locator('.graph .dates').all_text_contents())
+        p.screenshot(path=OUTPUT/'regression-failure.png',full_page=True)
+        raise
+    finally:p.close()
+
 def main():
     url=urlsplit(URL)
     if url.scheme not in ('http','https') or url.hostname not in ('localhost','127.0.0.1','::1'):
@@ -176,13 +332,15 @@ def main():
     patterns=os.getenv('BTC_CASES','*').split(',')
     cells=[(size,iv,mode) for size in ('desktop','mobile') for iv in INTERVALS for mode in MODES]
     chosen=[cell for cell in cells if any(fnmatchcase(':'.join(cell),s.strip()) for s in patterns)]
-    if not chosen:raise SystemExit('No cells match BTC_CASES')
+    checks=os.getenv('BTC_REGRESSION')=='1'
+    if not checks and not chosen:raise SystemExit('No cells match BTC_CASES')
     OUTPUT.mkdir(parents=True,exist_ok=True)
     posts=[]
     with sync_playwright() as pw:
         path=os.getenv('CHROME_PATH') or shutil.which('chromium')
         browser=pw.chromium.launch(executable_path=path,headless=True)
         try:
+            if checks:return regression(browser)
             for size in ('desktop','mobile'):
                 cases={(iv,mode) for target,iv,mode in chosen if target==size}
                 if cases:run(browser,size,cases,posts)
