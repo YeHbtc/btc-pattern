@@ -30,6 +30,8 @@ import engine
 import preview
 from scanner import Scanner, ROOT, WINDOWS, horizon as default_horizon, now_ms
 import validation
+import research_pages
+import comparisons
 
 BASE = Path(__file__).resolve().parent
 REVISION = (BASE/'REVISION').read_text().strip() if (BASE/'REVISION').is_file() else 'development'
@@ -96,11 +98,20 @@ class Search(BaseModel):
         return self
 
 
+class Comparison(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    interval:Literal['1M','1w','1d','4h','1h','15m']
+    kind:Literal['periods','modes']
+    through:int=Field(ge=1,le=4102444800000)
+
+
 def encode(value):
     return json.dumps(value,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
 
 
 def compute(opts, is_validation):
+    if is_validation=='compare':
+        return comparisons.compare(opts,MAX_HISTORY)
     opts=dict(opts)
     cutoff=opts.pop('_cutoff',None)
     live=opts.get('preview',False)
@@ -157,7 +168,13 @@ class Work:
     def enqueue(self, body, check):
         opts=body.model_dump(exclude_none=True,by_alias=True)
         watched={body.interval}
-        if body.preview:
+        if check=='compare':
+            if body.through>data.now():
+                raise HTTPException(422,'请使用已收盘的截止时间')
+            if body.kind=='periods':
+                watched=set(WINDOWS)
+                opts.pop('interval')
+        elif body.preview:
             if check:
                 raise HTTPException(422,'历史验证仅支持已收盘 K 线')
             opts['_cutoff']=data.now()//data.MINUTE*data.MINUTE
@@ -309,6 +326,11 @@ def matches(body:Search):
     return app.state.jobs.enqueue(body,False)
 
 
+@app.post('/api/v2/compare')
+def compare(body:Comparison):
+    return app.state.jobs.enqueue(body,'compare')
+
+
 @app.post('/api/v2/validation')
 def validate(body:Search):
     return app.state.jobs.enqueue(body,True)
@@ -359,5 +381,6 @@ async def events(request:Request,market:Market='spot'):
 
 
 dist=BASE/'web'/'dist'
+research_pages.install(app,dist)
 if dist.exists():
     app.mount('/',StaticFiles(directory=dist,html=True),name='web')

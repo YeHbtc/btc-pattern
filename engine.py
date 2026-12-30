@@ -5,10 +5,12 @@ Only the existence/continuity of that path is checked before retrieval.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 
 import numpy as np
 from scipy.ndimage import maximum_filter1d, minimum_filter1d
@@ -30,6 +32,10 @@ _EPS = 1e-12
 _CHUNK = 196608
 _DTW_POINTS = 224
 _SHORTLIST = 500
+_REF_DRAWS = 10_000
+_REF_SEED = 209675
+_reference_cache = OrderedDict()
+_reference_lock = Lock()
 
 
 def _step(interval):
@@ -697,6 +703,98 @@ def _returns(returns):
                 p10=lo, p90=hi)
 
 
+def _draw_reference_indices(starts, span, size, seed, draws):
+    """Uniform legal groups of fixed-length input + outcome windows.
+
+    prev[i] counts starts that can precede window i. If W(k,j) is the
+    number of k-groups among the first j starts, then the mass ending at
+    i is W(k-1,prev[i]). Sample the last member by its cumulative mass
+    and recurse into its legal prefix. No rejection bias near capacity.
+    """
+    if not 0 < size <= len(starts):
+        return None
+    rng = np.random.default_rng(seed)
+    prev = np.searchsorted(starts, starts-span, side='right')
+    bounds = np.full(draws, len(starts), dtype=np.intp)
+    chosen = np.empty((draws, size), dtype=np.intp)
+    # Recompute prefix counts instead of retaining a size x history table.
+    # Only vectors linear in the history and the small drawn groups survive.
+    for k in range(size, 0, -1):
+        ways = np.arange(len(starts)+1, dtype=np.float64)
+        for _ in range(1, k):
+            np.cumsum(ways[prev], out=ways[1:])
+        if not ways[-1]:
+            return None
+        targets = rng.random(draws)*ways[bounds]
+        indices = np.searchsorted(ways, targets, side='right')-1
+        chosen[:, k-1] = indices
+        bounds = prev[indices]
+    return chosen
+
+
+def _random_reference(s, starts, returns, observed):
+    size = len(observed)
+    if not size or not len(starts) or size*(s.n+s.h) > len(s.a):
+        return None
+    # Cache only the null distribution. A new ranking of the same size can
+    # reuse the draws but must compare against its own unrounded observations.
+    # Fingerprint the actual eligible positions and returns, so historical
+    # corrections invalidate a hit even if the row count and cutoff are fixed.
+    digest = hashlib.sha256(starts)
+    digest.update(returns)
+    key = (s.opts['interval'], s.n, s.h, size, int(s.q[0, 0]), int(s.q[-1, 0]),
+           len(starts), digest.digest(), _REF_SEED, _REF_DRAWS)
+    with _reference_lock:
+        if key not in _reference_cache:
+            picks = _draw_reference_indices(starts, s.n+s.h, size, _REF_SEED, _REF_DRAWS)
+            distribution = None
+            if picks is not None:
+                values = returns[picks]
+                counts = np.count_nonzero(values > 0, axis=1)
+                distribution = counts, np.median(values, axis=1, overwrite_input=True)
+            _reference_cache[key] = distribution
+            if len(_reference_cache) > 12:
+                _reference_cache.popitem(last=False)
+        _reference_cache.move_to_end(key)
+        distribution = _reference_cache[key]
+    if distribution is None:
+        return None
+    counts, medians = distribution
+    return dict(draws=_REF_DRAWS, size=size, seed=_REF_SEED,
+                up_tail=_pct(np.mean(counts >= np.count_nonzero(observed > 0))),
+                median_tail=_pct(np.mean(medians >= np.median(observed))))
+
+
+def _references(s, observed):
+    """Closed-bar references at the terminal horizon, using the fixed query
+    length even when elastic search chose a different historical length."""
+    a, q, n, h = s.a, s.q, s.n, s.h
+    starts = np.flatnonzero(continuous(a, n+h, s.opts['interval']))
+    if not len(starts):
+        return dict(history=dict(count=0, up_rate=None, median=None, mean=None),
+                    regime=None, random=None)
+    # Match validation._baseline's trend and volatility definitions. Keep
+    # invalid prices out of cumulative sums even outside eligible windows.
+    history = a[:-h]
+    bad = ~np.isfinite(history[:, 4]) | (history[:, 4] <= 0)
+    if bad.any():
+        history = history.copy()
+        history[bad, 4] = 1.
+    trend, vol, _ = _context(history, n)
+    qt, qv, _ = _context(q, n)
+    same = ((trend[starts] == qt) & (vol[starts] >= qv*(2/3)) & (vol[starts] <= qv*1.5))
+    del history, bad, trend, vol
+    anchors = starts+n-1
+    returns = 100*(a[anchors+h, 4]/a[anchors, 4]-1)
+
+    def describe(values):
+        return dict(count=len(values), up_rate=_pct(np.mean(values > 0)),
+                    median=_rounded(np.median(values)), mean=_rounded(np.mean(values)))
+
+    return dict(history=describe(returns), regime=describe(returns[same]) if same.any() else None,
+                random=_random_reference(s, starts, returns, observed))
+
+
 def _excursions(base, f):
     # Highs/lows for MFE/MAE, close-only peak-to-trough for max drawdown.
     closes = np.r_[base, f[:, 4]]
@@ -797,11 +895,14 @@ def match(query_series, history_series, opts, *, partial=None):
     quality = dict(label=('无可用样本' if not matches else '样本较少' if len(matches) < 10 else '可供对照'),
                    score=s.candidate_percentile, warnings=warnings,
                    coverage=_pct(len(matches) / int(opts.get('count', DEFAULT_COUNT))))
-    return dict(query=_bars(s.q), query_end=int(s.q[-1, 0]), matches=matches,
+    result = dict(query=_bars(s.q), query_end=int(s.q[-1, 0]), matches=matches,
                 stats=stats, heatmap=_heatmap(matches), candidates=s.candidates, excluded=s.excluded,
                 pattern=pattern(s.q), regime=_regime(s.q, s.q), effective_count=len(matches),
                 quality=quality, warnings=warnings, weights=s.weights,
                 engine=opts.get('mode', 'price'), reranked=s.reranked)
+    if partial is None:
+        result['references'] = _references(s, paths[:, -1])
+    return result
 
 
 def scan(query_series, history_series, opts):
@@ -834,8 +935,13 @@ def scan(query_series, history_series, opts):
         cdf = _pct((np.count_nonzero(earlier < _pct(score)) +
                     .5 * np.count_nonzero(earlier == _pct(score))) / len(earlier))
     summary = _excursions(x[-1, 4], s.a[i+n:i+n+s.h])
-    return dict(start=int(x[0, 0]), end=int(x[-1, 0]), length=n, query_end=int(s.q[-1, 0]),
+    result = dict(start=int(x[0, 0]), end=int(x[-1, 0]), length=n, query_end=int(s.q[-1, 0]),
                 score=_pct(score), percentile=cdf, calibration_n=len(previous), count=len(outcomes),
                 candidate_percentile=s.candidate_percentile, pattern=pattern(s.q)['name'],
                 spread=_rounded(stats['p90']-stats['p10']), up_rate=stats['up_rate'],
                 median=stats['median'], overlap=0, **summary)
+    if opts.get('with_references'):
+        result.update(references=_references(s, outcomes), mean=stats['mean'],
+                      up=stats['up'], down=stats['down'],
+                      best=_rounded(outcomes.max()), worst=_rounded(outcomes.min()))
+    return result

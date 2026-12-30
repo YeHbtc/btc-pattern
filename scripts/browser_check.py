@@ -28,6 +28,8 @@ def select_mode(p,mode):
     mode_button(p,mode).click()
 
 def check_home(p):
+    expect(p.locator('.consensus')).to_contain_text('多周期历史重合')
+    expect(p.locator('.board-caption')).to_contain_text('相似分不代表上涨概率')
     expect(p.locator('nav button')).to_have_text(['行情分析','历史验证','数据中心'])
     expect(p.locator('.scan-progress')).to_contain_text('已完成 · 6',timeout=180000)
     for selector in ('.hlevels','.consensus','.graph','.scanner','.matchtable','.mode-tabs','details.more'):
@@ -63,6 +65,17 @@ def check_samples(p, result, selected=1):
     assert 1<=size<=10 and result['options']['count']==10
     expect(p.locator('.pc-samples,.pc-ranks,.pc-key,[aria-label="历史样本图例"]')).to_have_count(0)
     expect(p.locator('.matchtable tbody tr')).to_have_count(size)
+    expect(p.locator('.evidence-count')).to_contain_text(f'{size} 段')
+    expect(p.locator('.evidence-summary .sample-rate')).to_be_visible()
+    if result.get('preview'):
+        assert 'references' not in result
+        expect(p.locator('.evidence-references')).to_have_count(0)
+    elif result.get('references'):
+        refs=result['references']
+        expect(p.locator('.evidence-summary .history-rate')).to_be_visible()
+        if refs.get('random'):
+            assert refs['random']['size']==size
+            expect(p.locator('.evidence-random')).to_contain_text('10,000')
     expect(p.locator('.matchtable .picked td').first).to_have_text(f'{selected:02d}')
     expect(p.locator('.dates .amber')).to_contain_text('历史 #'+str(selected))
 

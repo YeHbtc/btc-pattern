@@ -61,6 +61,8 @@ def verify_live(base, api):
                 if not any(t in reason for t in ("分钟","同步")):
                     raise
                 sleep(8)
+        if "references" in result:
+            raise ValueError(f"{iv} 预览错误引用了闭线对照")
         info = result["preview"]
         query = result["query"]
         closed = api(f"klines?interval={iv}&end={int(query[-1][0])-1}&limit={length-1}")["bars"]
@@ -80,6 +82,10 @@ def verify(base, revision, live=False):
         req = Request(base.rstrip("/") + "/api/v2/" + path, body, {"Content-Type": "application/json"})
         with urlopen(req, timeout=15) as response:
             return json.load(response)
+
+    def public(path):
+        with urlopen(base.rstrip("/") + "/" + path,timeout=20) as resp:
+            return resp.read().decode("utf-8")
 
     check(api("data-status"), revision)
     print("revision", revision)
@@ -102,7 +108,14 @@ def verify(base, revision, live=False):
                 or any(len(m["future"]) != HORIZONS[iv] or m["future"][-1][0] >= bars[0][0]
                        for m in result["matches"])):
             raise ValueError(f"{iv} K 线与历史匹配校验失败")
-        print(iv, "末根开盘时间 (ms)", int(bars[-1][0]), "匹配数", len(result["matches"]))
+        refs = result["references"]
+        random = refs["random"]
+        if (not refs["history"]["count"] or not random or random["draws"] != 10000
+                or random["size"] != len(result["matches"])
+                or not all(0 <= random[k] <= 100 for k in ("up_tail","median_tail"))):
+            raise ValueError(f"{iv} 历史对照异常")
+        print(iv, "closed", int(bars[-1][0]), "matches", len(result["matches"]),
+              "history", refs["history"]["count"], "draws", random["draws"])
     deadline = monotonic() + 180
     while True:
         board = api("scanner")
@@ -115,7 +128,15 @@ def verify(base, revision, live=False):
             or any(r["market"] != "spot" or r["length"] != PERIODS[r["interval"]]
                    or r["horizon"] != HORIZONS[r["interval"]] or not 1<=r["count"]<=10 for r in rows)):
         raise ValueError("自动扫描未覆盖现货六周期")
-    print("自动扫描已覆盖全部六个周期")
+    if any(not r.get('references') for r in rows):
+        raise ValueError("缺少新版扫描对照")
+    sitemap = public("sitemap.xml")
+    for path in ["", "method"]+["history/"+iv for iv in PERIODS]:
+        page = public(path)
+        if ("相似分不代表上涨概率" not in page or "application/ld+json" not in page
+                or "/"+path+"</loc>" not in sitemap or (path!="method" and "中位涨跌" not in page)):
+            raise ValueError(f"文字页面未就绪 {path}")
+    print("PAGES_OK 8 SCANS_OK 6")
     if live:
         verify_live(base, api)
 
