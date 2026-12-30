@@ -58,7 +58,7 @@ else
   fi
   [[ -s "$snapshot" ]] || fail '缺少独立行情快照，请设置 BTC_SNAPSHOT 或按 DATA.md 生成'
   cp "$snapshot" "$release/snapshot.npz"
-  cp requirements.txt data.py ingest.py preview.py engine.py validation.py scanner.py server.py snapshot.py "$release/"
+  cp requirements.txt data.py ingest.py preview.py engine.py validation.py scanner.py comparisons.py research_pages.py server.py snapshot.py "$release/"
   cp scripts/verify.py scripts/audit_history.py "$release/scripts/"
   cp -R deploy "$release/"
   if [[ ! -e .git && -s web/dist/index.html && ${REBUILD_WEB:-0} != 1 ]]; then

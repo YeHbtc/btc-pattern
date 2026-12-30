@@ -49,7 +49,7 @@ const metrics=computed(()=>{
    </div>
    <div v-if="!historical" class="health-detail">
     <b>{{dt(status?.last_time)}}</b>
-    <small>最新闭线开盘 · {{timeframe[interval]}}</small>
+    <small>最新闭线开盘时间 · {{timeframe[interval]}}</small>
    </div>
    <button class="status" v-if="!historical" @click="$emit('inspect')" :class="!status?.count||status.stale||status.gaps?'amber':'pos'">
     <Radio :size="15"/>{{health}}

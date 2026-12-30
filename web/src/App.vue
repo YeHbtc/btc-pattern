@@ -3,14 +3,18 @@ import {ref, shallowRef, reactive, shallowReactive, computed, onMounted, onUnmou
 import {ScanLine,Layers3,History,Database,ArrowRight,BookmarkPlus,BookMarked,Download,SlidersHorizontal,RotateCcw,Search,ChevronRight,RefreshCw,TriangleAlert,X,Play,Pause,StepForward,FolderOpen,ChevronDown} from 'lucide-vue-next'
 import PatternChart from './PatternChart.vue'
 import MarketHeadline from './MarketHeadline.vue'
+import EvidenceSummary from './EvidenceSummary.vue'
 import PreviewInfo from './PreviewInfo.vue'
 import {advance} from './chartModel'
 import {timeframes,timeframe,api,labels,bars,defaults,saveBook,modes,dt,pct,inputDate,fmt,side,utc,bjtDay,bjtHeatmap,url,download,openAt,type Bar,type Dict,type Market,type Bookmark,type Quote} from './api'
 
 const AnalysisPlot=defineAsyncComponent(()=>import('./AnalysisPlot.vue'))
+const ValidationTables=defineAsyncComponent(()=>import('./ValidationTables.vue'))
+const ComparisonPanel=defineAsyncComponent(()=>import('./ComparisonPanel.vue'))
 const pages=['行情分析','历史验证','数据中心']
 const icons=[Layers3,History,Database]
-const page=ref(1), market:Market='spot', interval=ref('1h')
+const requestedInterval=new URLSearchParams(location.search).get('interval')||''
+const page=ref(1), market:Market='spot', interval=ref(timeframes.includes(requestedInterval)?requestedInterval:'1h')
 const quickModes=modes.filter(m=>m!=='vector')
 const sampleLimit=10
 const previewTabs=reactive(new Set<string>())
@@ -91,7 +95,7 @@ const last=computed(()=>query.value.at(-1))
 const saved=computed(()=>result.value?.options||{})
 const revealed=computed(()=>view.value.actual.slice(0,view.value.reveal))
 const visibleStats=computed<Dict[]>(()=>result.value?.stats||[])
-const recentMetric=computed<Dict|undefined>(()=>report.value?.metrics?.at(-1))
+
 const extremes=computed(()=>{
   const future:Bar[]=chosen.value?.future||[]
   if(!future.length)return
@@ -398,6 +402,7 @@ function bookmarkView(b:Bookmark){
   if(raw.matches.length>sampleLimit){
     // Compute the distribution from the bars actually on screen. Do not carry
     // a twenty-path summary onto a ten-path chart or change the archived data.
+    delete result.references
     result.stats=(raw.stats||[]).flatMap(({horizon:h}:Dict)=>{
       const values=matches.map(m=>100*(m.future[h-1]?.[4]/m.bars.at(-1)?.[4]-1)).sort((a,b)=>a-b)
       if(!values.every(Number.isFinite))return []
@@ -477,7 +482,7 @@ onUnmounted(()=>{
  <div v-if="feedError" class="warn" role="alert">{{feedError}}<button @click="refresh()">重试</button></div>
  <template v-if="page!==3">
  <div v-if="inspect" class="panel inspection flex">
-   <div><strong>周期共振 · {{timeframe[interval]}} 历史片段</strong>
+   <div><strong>多周期历史重合 · {{timeframe[interval]}} 历史片段</strong>
     <small>{{dt(inspect.row.start)}} — {{dt(inspect.row.end)}} 北京时间 · 价格走势首名</small>
    </div>
    <button @click="navigate(1,inspect.from)">返回 {{timeframe[inspect.from]}} 分析</button>
@@ -504,7 +509,8 @@ onUnmounted(()=>{
   <div class="board-caption" v-if="realtime">
    <small>历史终点及随后涨跌 · 相似分不代表上涨概率</small>
    <div class="consensus">
-    <strong>周期共振</strong>
+    <strong>多周期历史重合</strong>
+    <small>仅表示首名时段重叠，不能算作多份独立证据。</small>
     <small v-if="!consensus.length">{{board.pending||board.version==null?'扫描中…':'暂无重合时段'}}</small>
     <div v-for="c in consensus" :key="c.start+'-'+c.end" class="overlap">
      <small>{{dt(c.start,false)}} — {{dt(c.end,false)}}</small>
@@ -589,6 +595,7 @@ onUnmounted(()=>{
       <span>{{view.reveal}} / {{saved.horizon}} 根</span>
       <b v-if="view.reveal&&last">实际 {{pct((revealed.at(-1)![4]/last[4]-1)*100)}}</b>
     </div>
+    <EvidenceSummary v-if="chosen" :result="result"/>
     <div v-for="w in result.warnings" class="alertline">{{w}}</div>
     <p v-if="preview" class="hint">预览以历史同进度快照价为基准，后续从下一根完整 K 线开始计算。预览统计与闭线结果分开。</p>
     <div v-if="chosen" class="summary">
@@ -606,7 +613,7 @@ onUnmounted(()=>{
     <h2><Layers3 :size="17"/> {{timeframe[interval]}} {{preview?'预览排名':'历史排名'}}</h2>
     <button class="ghost" @click="exportCsv"><Download :size="14"/> CSV</button>
    </div>
-   <small class="sample-count">独立样本 {{result.matches.length}} / {{sampleLimit}} 段 · {{fmt(result.candidates,0)}} 个候选</small>
+   <small class="sample-count">不重叠样本 {{result.matches.length}} / {{sampleLimit}} 段 · {{fmt(result.candidates,0)}} 个候选</small>
    <div class="scroll matchtable rail">
     <table>
      <thead><tr><th>#</th><th>历史终点 · 北京时间</th><th>相似分</th><th>随后 {{saved.horizon}} 根</th></tr></thead>
@@ -627,20 +634,8 @@ onUnmounted(()=>{
   <div class="dividerTitle"><h2>滚动历史验证</h2><div class="flex"><select v-model.number="opts.samples"><option v-for="n in [10,20,40,80,100]" :value="n">最多 {{n}} 次</option></select><button class="primary" @click="check" :disabled="pendingReport">{{pendingReport?'验证中…':'运行验证'}}</button></div></div>
   <p>使用图上这组参数，按时间保留最后 20% 作样本外验证。每个时点只检索当时已知的完整历史。Brier 分数和误差越低越好。</p>
   <p v-if="view.reportError" class="amber">{{view.reportError}}</p>
-  <template v-if="report">
-   <h3>有效 {{report.samples}} / {{report.attempts}} 次 · 测试从 {{dt(report.split)}} 开始</h3>
-   <p>窗口自 {{dt(report.history_start)}} 起，最多取 {{fmt(report.bar_limit,0)}} 根。<span v-for="w in report.warnings">{{w}} </span></p>
-   <div class="scroll"><table><thead><tr><th>随后</th><th>次数</th><th>方向一致</th><th>绝对误差</th><th>路径误差</th><th>持平误差</th><th>Brier</th><th>历史基准</th><th>同环境</th><th>相对基准改善 95% 区间</th></tr></thead><tbody>
-    <tr v-for="m in report.metrics"><td>{{m.horizon}} 根</td><td>{{m.n}}</td><td>{{fmt(m.hit_rate,1)}}%</td><td>{{fmt(m.mae)}}pp</td><td>{{fmt(m.path_mae)}}pp</td><td>{{fmt(m.flat_mae)}}pp</td><td>{{fmt(m.brier,3)}}</td><td>{{fmt(m.baseline_brier,3)}}</td><td>{{fmt(m.regime_brier,3)}}</td><td>{{m.delta_ci?.map((n:number)=>fmt(n,3)).join(' 至 ')??'证据不足'}}</td></tr>
-   </tbody></table></div>
-   <h3><span class="pos">实际收益</span> / <span class="amber">历史中位映射</span>　·　观察 {{saved.horizon}} 根</h3>
-   <AnalysisPlot v-if="report.points.length" :data="report.points" report/>
-   <div class="triples">
-    <div v-for="(items,k) in {样本排名:recentMetric?.top,年份:report.years,首名分段:report.by_score}"><h3>{{k}}</h3>
-     <div class="flex breakdown" v-for="g in items"><span>{{g.year??(g.k?'前 '+g.k:g.low+'–'+g.high)}} · {{g.n}} 次</span><b>{{fmt(g.hit_rate,1)}}% 同向</b><span>路径误差 {{fmt(g.path_mae)}}pp</span></div>
-    </div>
-   </div>
-  </template>
+  <ValidationTables v-if="report" :report="report" :horizon="saved.horizon"/>
+  <ComparisonPanel :key="interval+'-'+result.asof" :interval="interval" :asof="result.asof" :disabled="pendingReport"/>
  </section>
  <details class="panel more" v-if="result&&chosen" :key="key" :open="view.more" @toggle="toggleDetails">
   <summary><ChevronDown :size="17"/>{{preview?'更多预览分析':'更多分析'}}<small>相似度构成 · 后续分布 · 样本月份</small></summary>
@@ -686,7 +681,7 @@ onUnmounted(()=>{
   <p>数据来自币安公开 K 线。缺失记录不前向填充，跨缺口的片段不参与匹配。</p>
   <p v-for="err in rows[0]?.errors" class="amber">{{err}}</p>
  </section>
- <footer>BTCUSDT · Binance Spot　 /　北京时间　 /　历史路径仅供对照，未来走势可能完全不同。</footer>
+ <footer><a href="/method">算法与验证</a>　<a :href="'/history/'+interval">本周期文字版</a>　 ·　BTCUSDT · Binance Spot　 /　北京时间　 /　历史路径仅供对照，未来走势可能完全不同。</footer>
 </main>
 <div v-if="message" class="toast" role="status">{{message}}</div>
 <div v-if="drawer" class="overlay" @click.self="drawer=false">

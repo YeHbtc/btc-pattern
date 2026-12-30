@@ -121,7 +121,7 @@ class Scanner:
                 continue
             stamp = ':'.join(str(entry.get(k)) for k in ('last_time','count','gaps','updated_at'))
             # Changing display depth invalidates summaries, not prior top-score calibration.
-            stamp += f':top{engine.DEFAULT_COUNT}'
+            stamp += f':top{engine.DEFAULT_COUNT}:refs1'
             n = WINDOWS[itv][0]
             if entry['count'] < 2*n+horizon(n):
                 continue
@@ -159,7 +159,7 @@ class Scanner:
                     previous=engine.scan(part,part,{**opts,'end':int(part[-1,0])})
                     if previous:
                         calib.append(dict(query_end=int(part[-1,0]),score=float(previous['score'])))
-            best=engine.scan(a,a,dict(opts,calibration=calib))
+            best=engine.scan(a,a,dict(opts,calibration=calib,with_references=True))
             if best:
                 best.update(market=m, interval=itv, length=n, horizon=opts['horizon'],
                             query_end=int(a[-1,0]),rare=best['count']<10,
